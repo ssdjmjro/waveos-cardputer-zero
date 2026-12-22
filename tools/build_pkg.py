@@ -133,6 +133,16 @@ if [ "$1" = configure ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl restart waveos-password-guard.path >/dev/null 2>&1 || true
     systemctl start waveos-password-guard.service >/dev/null 2>&1 || true
+    # Raspberry Pi's userconfig dialog now runs only for a userconf.txt (its WAVE drop-in); one
+    # already waiting on the invisible tty8 holds multi-user.target, so stop it
+    uc=
+    for f in /boot/firmware/userconf.txt /boot/firmware/userconf /boot/userconf.txt /boot/userconf; do
+      [ -e "$f" ] && uc=1
+    done
+    if [ -z "$uc" ] && [ "$(systemctl is-active userconfig.service 2>/dev/null)" = activating ]; then
+      systemctl stop userconfig.service >/dev/null 2>&1 || true
+      systemctl reset-failed userconfig.service >/dev/null 2>&1 || true
+    fi
     if [ -s /run/waveos/default-password ]; then
       echo "waveos-zero: SSH takes keys only until a default or easy-to-guess password is changed" \
            "(account: $(tr '\n' ' ' < /run/waveos/default-password | sed 's/ $//'); change it with passwd)"
@@ -185,6 +195,22 @@ disable ssh.socket
 # SSH takes keys only while an account has a default or easy-to-guess password
 enable waveos-password-guard.service
 enable waveos-password-guard.path
+# Remote desktop and other network servers. Stock never enables these in /etc, but its first
+# boot does (Debian's presets enable every unit that is not listed): two VNC servers that take
+# any account's password, "pi"/"raspberry" too during setup, and stay on after SSH NO; scanner
+# sharing; the NFS portmapper on port 111. Nothing on the device uses them.
+disable wayvnc.service
+disable wayvnc-control.service
+disable vncserver-virtuald.service
+disable vncserver-x11-serviced.service
+disable saned.socket
+disable rpcbind.service
+disable rpcbind.socket
+# NetworkManager runs the network. networkd, also switched on by that first boot, manages no
+# link here, and its wait-online check held network-online.target for 2 minutes every boot.
+disable systemd-networkd.service
+disable systemd-networkd.socket
+disable systemd-networkd-wait-online.service
 """
 
 DESKTOP = """[Desktop Entry]
@@ -265,6 +291,9 @@ def main():
     os.makedirs(units)
     for unit in ("waveos-password-guard.service", "waveos-password-guard.path"):
         shutil.copy(os.path.join(ROOT, "src/system", unit), units)
+    os.makedirs(os.path.join(units, "userconfig.service.d"))
+    shutil.copy(os.path.join(ROOT, "src/system/userconfig-waveos.conf"),
+                os.path.join(units, "userconfig.service.d", "waveos.conf"))
     dropin = os.path.join(STAGE, "usr/lib/systemd/user/APPLaunch.service.d")
     os.makedirs(dropin)
     shutil.copy(os.path.join(ROOT, "src/system/applaunch-waveos.conf"), os.path.join(dropin, "waveos.conf"))

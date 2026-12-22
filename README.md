@@ -9,16 +9,19 @@ a vertical-list home screen and five prebuilt apps.
 **Home screen.** A vertical list replaces the carousel: Terminal, SSH Hosts, IR, Claude
 Code and Gemini first, then Settings and Store, then every other app (built-in and from
 the Store). Up/Down move, Left/Right jump a page, Enter opens. It is the stock launcher
-(APPLaunch 0.6.111) rebuilt with `launcher/waveos-launcher.patch`, so the lock screen,
-Settings, sudo prompts, battery and Store handling are unchanged. The patch also makes the
-whole launcher react the moment a key arrives (instead of on the next 33 ms poll) and
+(APPLaunch 0.6.111) rebuilt with `launcher/waveos-launcher.patch`, so Settings, sudo prompts,
+battery and Store handling work exactly as before. The lock screen gets a WAVE clock face and
+keeps M5's keys: any key wakes the screen, then Tab and Enter unlock it. The patch also makes
+the whole launcher react the moment a key arrives (instead of on the next 33 ms poll) and
 animate at up to 60 fps instead of 30.
 
 ## Install
 
 1. Get `waveos-zero-<date>.img.xz` (and its `.sha256`): from this repository's releases when one
-   is published, or build it yourself (below). It needs a microSD card of **16 GB or more**
-   (the same as M5's image); everything on the card is erased.
+   is published, or build it yourself (below). It needs a microSD card of **16 GB or more**: the
+   image is 15.9 GB, the same as M5's, and a few cards sold as 16 GB are slightly smaller
+   (`fw/flash.sh` refuses those). Everything on the card is erased; on a bigger card the setup
+   grows the system to fill it, as stock does.
 2. Flash it with Raspberry Pi Imager (*Choose OS → Use custom*), balenaEtcher, or on Linux:
    `fw/flash.sh` lists the cards it may write, `fw/flash.sh /dev/sdX` writes the newest image
    in `out/` (it refuses internal disks, asks you to type the device name, and reads the card
@@ -51,6 +54,22 @@ password with `passwd` in Terminal, or *SSH Hosts → This device → P*, and pa
 back on by themselves. *This device* also turns SSH on and off later (it asks for your
 password). Installing the package on a running device leaves its SSH setting as it is.
 
+**Other network servers.** The stock first boot also switches on two VNC servers (`wayvnc` on
+port 5900, RealVNC's virtual desktops on 5999; both take any account's password, `pi` /
+`raspberry` too while the setup runs, and stay on after SSH NO), scanner sharing (`saned`, port
+6566) and `systemd-networkd`, which manages nothing next to NetworkManager but held up
+`network-online.target` for 2 minutes on every boot. Stock itself enables the NFS portmapper
+`rpcbind` (port 111). WAVE OS keeps all of these off, so until you turn SSH on the device answers
+only mDNS (`<name>.local`). To use one, turn it on, e.g. `sudo systemctl enable --now wayvnc`.
+Installing the package on a running device leaves them as they are.
+
+**Raspberry Pi's user dialog.** Stock also leaves Raspberry Pi's own first-user dialog switched
+on next to M5's setup. It waits on a console the CardputerZero never shows, so the system never
+finishes starting (`systemctl is-system-running` stays at `starting`, and everything ordered
+after `multi-user.target` never runs), and SSH greets every login with "SSH may not work until a
+valid user has been set up". WAVE OS runs that dialog only for a `userconf.txt` on the boot
+partition, and removes the banner once no account has a default password.
+
 **M5 launcher updates.** If you update the launcher from Settings, M5's updater installs a
 newer APPLaunch. WAVE notices (a dpkg trigger) and hands the home screen back to the
 stock launcher of that version, so its files and binary always match; the WAVE apps stay.
@@ -64,8 +83,8 @@ A WAVE OS release built for that version brings the list home screen back.
 | **Claude Code** | Claude Code (native arm64 build, installed from Anthropic the first time you open the app) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
 | **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
 
-The theme replaces 73 launcher images: glowing gradient glyph icons, the WAVE wordmark, a
-neon lock screen and boot logo, and a slim status bar. It's applied with `dpkg-divert`, so
+The theme replaces 73 launcher images: glowing gradient glyph icons, the WAVE wordmark, the
+wallpapers and boot logo, and a slim status bar. It's applied with `dpkg-divert`, so
 removing the package restores the stock look.
 
 ## Layout
@@ -98,11 +117,13 @@ fw/build_fw.sh                                    # the flashable image
 first-boot services masked for those boots only. Boot 1 installs the dependencies, the WAVE
 package, Node.js and Gemini CLI. Boot 2 attaches the stock image read-only and puts every
 piece of per-device and first-boot state back exactly as stock has it: machine-id, SSH host
-keys, NetworkManager secret, VNC keys, cloud-init, the `pi` home folder. It also removes the
-emulator's files. The disk is then streamed into xz, so no 15 GB raw copy is written. The
-real device still runs the normal setup wizard on its first boot. `fw/work/finalize.log`
-lists what was restored, plus any remaining non-package change, for review.
-`--resume` re-runs only boot 2.
+keys, NetworkManager secret, VNC keys, cloud-init, the `pi` home folder. It turns off ADB, the
+fio server and SSH (checking the presets the device's first boot will apply), turns on the
+password guard, and removes the emulator's files. The disk is then streamed into xz, so no
+15 GB raw copy is written. The real device still runs the normal setup wizard on its first
+boot. `fw/work/finalize.log` lists what was restored, plus any remaining non-package change,
+for review. `--keep` keeps the build disk; `--resume` then installs the newest package into it
+and re-runs only boot 2.
 
 Claude Code is not in the image: Anthropic's terms allow using it but not redistributing it.
 The Claude Code app installs it from Anthropic the first time you open it (one press, needs
@@ -113,8 +134,10 @@ Flash `out/waveos-zero-<date>.img.xz` as described under *Install*.
 
 ## Develop
 
-Preview any screen on the host as a PNG:
-`WAVE_LIB=src WAVE_PNG=out.png WAVE_KEYS="down enter wait:1" .venv/bin/python bin/wave-app ir`
+Preview any screen on the host as a PNG (after `python3 -m venv .venv && .venv/bin/pip install
+pillow pyte qrcode`; `WAVE_SHARE` adds the wallpapers, icons and IR library that
+`tools/build_pkg.py` stages):
+`WAVE_LIB=src WAVE_SHARE=build/pkg/usr/share/waveos WAVE_PNG=out.png WAVE_KEYS="down enter wait:1" .venv/bin/python bin/wave-app ir`
 
 On the emulator: `tools/devrun.sh ir` (pushes src, stops the launcher, runs the app),
 `tools/devrun.sh --log`, `tools/devrun.sh --launcher`. `modprobe rc-loopback` in the guest
@@ -122,7 +145,8 @@ gives a `/dev/lirc0` that loops sent IR back into the receiver.
 
 ## Credits
 
-WAVE OS code: MIT (`LICENSE`). IR library: [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB)
+WAVE OS code: MIT (`LICENSE`). The wallpaper artwork in `art/`, and the theme images made
+from it, are not covered by that license. IR library: [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB)
 (CC0). Launcher, Store and the stock images in `theme/stock-images`: M5Stack (MIT); the
 launcher binary also contains third-party code under its own licenses (see `LICENSES/` in
 [CardputerZero/launcher](https://github.com/CardputerZero/launcher), including GPL-3.0 `tree.hh`),

@@ -18,7 +18,9 @@ for e in mp:
     n = e["length"]
     if e.get("compressed"):
         sys.exit("compressed clusters are not supported")
-    if e["data"] and not e["zero"] and "offset" in e:
+    if e["data"] and not e["zero"]:
+        if "offset" not in e:              # never stream zeros in place of data
+            sys.exit(f"no file offset for the data at {pos} (depth {e['depth']}): cannot stream this disk")
         fd, off, left = fds[e["depth"]], e["offset"], n
         while left:
             chunk = os.pread(fd, min(left, 4 << 20), off)

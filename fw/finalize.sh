@@ -79,6 +79,17 @@ for u in cardputer-adb-hotplug.service adbd.service fio.service; do
   set_unit disable "$u"
 done
 
+# Stock's first boot also switches on two VNC servers (they take any account's password, the
+# image's "pi"/"raspberry" too), scanner sharing and networkd; stock /etc itself enables the NFS
+# portmapper on port 111. Nothing on the device uses them; the preset keeps the first boot off them.
+echo "== remote desktop, scanner sharing, portmapper and networkd stay off"
+for u in wayvnc.service wayvnc-control.service vncserver-virtuald.service vncserver-x11-serviced.service \
+         saned.socket rpcbind.service rpcbind.socket \
+         systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service; do
+  unit_known "$u" || { echo "  $u: not installed"; continue; }
+  set_unit disable "$u"
+done
+
 # Stock enables SSH from the first boot on, while the image's "pi" account still has the password
 # "raspberry", and its socket keeps port 22 open even after the setup's "Enable SSH: NO". In WAVE
 # OS SSH is off until that question is answered YES (which enables ssh.service), and the password
