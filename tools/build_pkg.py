@@ -125,6 +125,20 @@ if [ "$1" = configure ] && [ ! -e "$HARDENED" ]; then
   rm -f /var/lib/waveos/network-services-off
   : > "$HARDENED"
 fi
+# SSH takes keys only while an account has a default or easy-to-guess password ("raspberry",
+# "pi", the user name): checked before sshd starts and whenever a password changes
+if [ "$1" = configure ]; then
+  systemctl enable waveos-password-guard.service waveos-password-guard.path >/dev/null 2>&1 || true
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl restart waveos-password-guard.path >/dev/null 2>&1 || true
+    systemctl start waveos-password-guard.service >/dev/null 2>&1 || true
+    if [ -s /run/waveos/default-password ]; then
+      echo "waveos-zero: SSH takes keys only until a default or easy-to-guess password is changed" \
+           "(account: $(tr '\n' ' ' < /run/waveos/default-password | sed 's/ $//'); change it with passwd)"
+    fi
+  fi
+fi
 if [ "$1" = configure ]; then
   restart_launchers
 fi
@@ -142,6 +156,12 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
 fi
 if [ "$1" = remove ] || [ "$1" = purge ]; then
   find /usr/lib/waveos -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+  systemctl disable --now waveos-password-guard.path waveos-password-guard.service >/dev/null 2>&1 || true
+  rm -f /run/waveos/default-password
+  if [ -e /etc/ssh/sshd_config.d/01-waveos-default-password.conf ]; then
+    rm -f /etc/ssh/sshd_config.d/01-waveos-default-password.conf
+    systemctl try-reload-or-restart ssh.service >/dev/null 2>&1 || true
+  fi
 fi
 exit 0
 """
@@ -157,6 +177,14 @@ PRESET = """# WAVE OS: off unless the owner turns them on (see the waveos-zero p
 disable cardputer-adb-hotplug.service
 disable adbd.service
 disable fio.service
+# SSH stays off until the first-boot setup's "Enable SSH" says YES (that enables ssh.service).
+# Stock enables both from the start, while the image's "pi" account still has the password
+# "raspberry"; and the socket keeps port 22 open (starting sshd on demand) even after a NO.
+disable ssh.service
+disable ssh.socket
+# SSH takes keys only while an account has a default or easy-to-guess password
+enable waveos-password-guard.service
+enable waveos-password-guard.path
 """
 
 DESKTOP = """[Desktop Entry]
@@ -230,6 +258,13 @@ def main():
     os.chmod(os.path.join(lib, "waveos-defaults"), 0o755)
     shutil.copy(os.path.join(ROOT, "src/system/wave-node-install"), os.path.join(lib, "wave-node-install"))
     os.chmod(os.path.join(lib, "wave-node-install"), 0o755)
+    shutil.copy(os.path.join(ROOT, "src/system/password-guard"), os.path.join(lib, "password-guard"))
+    os.chmod(os.path.join(lib, "password-guard"), 0o755)
+    shutil.copy(os.path.join(ROOT, "src/system/ssh-default-password.txt"), share)
+    units = os.path.join(STAGE, "usr/lib/systemd/system")
+    os.makedirs(units)
+    for unit in ("waveos-password-guard.service", "waveos-password-guard.path"):
+        shutil.copy(os.path.join(ROOT, "src/system", unit), units)
     dropin = os.path.join(STAGE, "usr/lib/systemd/user/APPLaunch.service.d")
     os.makedirs(dropin)
     shutil.copy(os.path.join(ROOT, "src/system/applaunch-waveos.conf"), os.path.join(dropin, "waveos.conf"))

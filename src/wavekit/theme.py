@@ -123,11 +123,47 @@ def glow(img, mask, x, y, color=CYAN, radius=4, strength=0.8):
     img.paste(hit[2], (x, y), hit[1])
 
 
+# Symbols command-line tools print that the UI fonts lack (installers, AI CLIs): drawn as the
+# closest one the font has instead of an empty box. Other missing characters are left alone.
+_GLYPH_FALLBACK = {"✔": "✓", "✖": "✗", "★": "*", "☆": "*", "⏺": "●", "⎿": "└", "✻": "*",
+                   "✢": "*", "✳": "*", "✶": "*", "✽": "*", "❯": ">", "❮": "<"}
+
+
+@functools.lru_cache(None)
+def _notdef(fnt):
+    m = fnt.getmask("\U0010FFFD")            # never in a font: its "missing glyph" shape
+    return m.size, bytes(m)
+
+
+@functools.lru_cache(4096)
+def has_glyph(fnt, ch):
+    try:
+        m = fnt.getmask(ch)
+        return (m.size, bytes(m)) != _notdef(fnt)
+    except Exception:                       # a font that cannot even say: draw as it is
+        return True
+
+
+def drawable(fnt, s):
+    """s with symbols this font cannot draw swapped for close ones it can."""
+    if s.isascii():
+        return s
+    out = []
+    for ch in s:
+        if ch.isspace() or ord(ch) < 0x80 or has_glyph(fnt, ch):
+            out.append(ch)
+            continue
+        alt = _GLYPH_FALLBACK.get(ch) or ("·" if 0x2800 <= ord(ch) <= 0x28FF else None)  # braille spinners
+        out.append(alt if alt and has_glyph(fnt, alt) else ch)
+    return "".join(out)
+
+
 @functools.lru_cache(512)
 def text_sprite(s, kind, size, anchor):
     """Rendered text as (alpha mask, dx, dy) relative to the anchor point; cached so a
     frame only pastes text instead of rasterising it again."""
     fnt = font(kind, size)
+    s = drawable(fnt, s)
     x0, y0, x1, y1 = fnt.getbbox(s, anchor=anchor)
     m = Image.new("L", (max(x1 - x0, 1), max(y1 - y0, 1)), 0)
     ImageDraw.Draw(m).text((-x0, -y0), s, font=fnt, fill=255, anchor=anchor)

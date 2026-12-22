@@ -26,7 +26,9 @@ animate at up to 60 fps instead of 30.
 3. Put the card in the CardputerZero and switch it on. The first boot is M5's own setup,
    exactly as on the stock image: the keyboard guide, then *First Setup* (time zone, device
    name, **your user name and password**, network, **SSH on/off**), then a restart into the
-   WAVE home screen. No accounts, keys or Wi-Fi networks are built into the image.
+   WAVE home screen. No accounts, keys or Wi-Fi networks are built into the image. The setup
+   suggests the user `pi` with the password `pi`: type your own password there (if you keep
+   it, SSH takes keys only until you change it, see below).
 
 Already running M5's image? `sudo apt install ./waveos-zero_<version>_arm64.deb` adds the WAVE
 apps, theme and home screen (Claude Code and Gemini are then installed from their apps).
@@ -38,8 +40,16 @@ helper restarts it whenever USB reconnects) and an `fio --server` benchmark daem
 WAVE OS keeps them off: a systemd preset stops the device's first boot from enabling them, and
 installing the package on a running device turns them off once. For ADB over USB during
 development, `sudo systemctl enable --now adbd cardputer-adb-hotplug` turns it back on, network
-port included, so only do that on networks you trust. SSH stays exactly as you choose it in the
-first-boot setup.
+port included, so only do that on networks you trust.
+
+**SSH** follows the setup's *Enable SSH* answer. On the stock image SSH runs from the first
+boot, while the image's `pi` account still has the password `raspberry`, and port 22 stays open
+even after answering NO (systemd's `ssh.socket` starts sshd on demand). In WAVE OS SSH is off
+until you answer YES. While any account has a default or easy-to-guess password (`raspberry`,
+`pi`, or the user name itself), SSH takes keys only and its login banner says why; change the
+password with `passwd` in Terminal, or *SSH Hosts → This device → P*, and password logins come
+back on by themselves. *This device* also turns SSH on and off later (it asks for your
+password). Installing the package on a running device leaves its SSH setting as it is.
 
 **M5 launcher updates.** If you update the launcher from Settings, M5's updater installs a
 newer APPLaunch. WAVE notices (a dpkg trigger) and hands the home screen back to the
@@ -49,7 +59,7 @@ A WAVE OS release built for that version brings the list home screen back.
 | App | What it does |
 | --- | --- |
 | **Terminal** | Login shell with tabs, three text sizes (up to 64x14 characters), truecolor, 2000 lines of scrollback. **Fn+H** opens the WAVE menu: show any link on screen as a QR code, paste text typed on your phone, scroll back, text size, new tab. |
-| **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and this device's own SSH server on/off with its address as a QR code. Replaces the built-in SSH tile, which is hidden by default and can be turned back on in Settings. |
+| **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and *This device*: its SSH server on/off, a password change, and its address as a QR code. Replaces the built-in SSH tile, which is hidden by default and can be turned back on in Settings. |
 | **IR** | **TV Off**: sweeps 700 power codes, most common first. **Universal remote**: TV, audio, projector, streaming, AC, fan and lights, where each button tries every known code; press Enter when it works to save that code. **Learn** any remote (protocol decoded, waveform shown). **Sniffer**: a live log of every IR signal nearby, which you can replay or save. **Library**: 9,000+ remotes from Flipper-IRDB. **Macros**: record button sequences with their timing. Remotes are Flipper Zero `.ir` files in `~/IR`. From SSH: `wave-ir list`, `wave-ir send "Living room TV" power`, `wave-ir macro "Movie night"`, `wave-ir tvoff`, `wave-ir learn`. |
 | **Claude Code** | Claude Code (native arm64 build, installed from Anthropic the first time you open the app) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
 | **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
@@ -63,6 +73,7 @@ removing the package restores the stock look.
 ```
 src/wavekit/   toolkit: framebuffer, raw evdev keyboard, theme, glyphs, widgets, terminal, IR, phone link
 src/waveapps/  terminal, ssh, ir, claude, gemini (aicli.py shared by the two AI apps)
+src/system/    first-run defaults, the launcher drop-in, the Node.js installer, the SSH password guard
 theme/         make_theme.py (art/ -> launcher images, wallpapers, icons)
 tools/         build_irdb.py, build_pkg.py (-> dist/waveos-zero_*.deb), devrun.sh (run an app in the emulator)
 launcher/      waveos-launcher.patch + waveos-sdk.patch on APPLaunch launcher-v0.6.111, build_in_emu.sh

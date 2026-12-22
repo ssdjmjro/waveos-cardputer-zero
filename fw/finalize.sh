@@ -52,20 +52,50 @@ for p in $RESTORE; do
 done
 rm -f /etc/ssh/ssh_host_*
 
+# Unit state is changed and checked offline ("systemctl --root"), on the unit and preset files
+# themselves: calls to the running systemd time out in the emulator while it is busy, and a failed
+# call must never pass as "disabled". The root is a bind mount of /, so it shows the files as the
+# image will have them, without the runtime state the build boots keep in /run (they mask ssh).
+IMGROOT=/mnt/imgroot
+mkdir -p $IMGROOT && mount --bind / $IMGROOT || fail "cannot bind-mount / on $IMGROOT"
+unit_state()  { systemctl --root=$IMGROOT is-enabled "$1" 2>/dev/null; }
+unit_preset() { systemctl --root=$IMGROOT list-unit-files --no-legend "$1" 2>/dev/null | awk '{print $3}'; }
+unit_known()  { [ -n "$(systemctl --root=$IMGROOT list-unit-files --no-legend "$1" 2>/dev/null)" ]; }
+set_unit() {      # set_unit enable|disable UNIT: change it now and check it, and its first-boot preset
+  local want=${1}d u=$2
+  SYSTEMCTL_SKIP_SYSV=1 systemctl --root=$IMGROOT "$1" "$u" 2>&1 | sed 's/^/    /'
+  [ "$(unit_state "$u")" = "$want" ] || fail "$u is '$(unit_state "$u")', not $want"
+  [ "$(unit_preset "$u")" = "$want" ] || fail "$u: first-boot preset is '$(unit_preset "$u")', not $want"
+  echo "  $u: $want, first-boot preset $want"
+}
+
 # The stock image enables these on its first boot (systemd presets): adbd (TCP 5555) and
 # "fio --server" (TCP 8765) give a root shell to anyone on the same network without a password,
 # and cardputer-adb-hotplug restarts adbd whenever USB reconnects. WAVE's preset file keeps them
-# off on the device's first boot: check that it does, and that nothing enables them now.
+# off on the device's first boot.
 echo "== network root shells stay off"
-systemctl daemon-reload            # unit files and presets changed since boot: drop cached state
 for u in cardputer-adb-hotplug.service adbd.service fio.service; do
-  systemctl cat "$u" >/dev/null 2>&1 || { echo "  $u: not installed"; continue; }
-  systemctl disable "$u" >/dev/null 2>&1 || true
-  p=$(systemctl show -P UnitFilePreset "$u" 2>/dev/null)
-  [ "$p" = disabled ] || fail "$u: first-boot preset is '$p', not disabled"
-  systemctl is-enabled --quiet "$u" 2>/dev/null && fail "$u is still enabled"
-  echo "  $u: off, first-boot preset disabled"
+  unit_known "$u" || { echo "  $u: not installed"; continue; }
+  set_unit disable "$u"
 done
+
+# Stock enables SSH from the first boot on, while the image's "pi" account still has the password
+# "raspberry", and its socket keeps port 22 open even after the setup's "Enable SSH: NO". In WAVE
+# OS SSH is off until that question is answered YES (which enables ssh.service), and the password
+# guard keeps SSH to keys only while an account has a default or easy-to-guess password.
+echo "== SSH off until the first-boot setup turns it on; password guard on"
+set_unit disable ssh.service
+set_unit disable ssh.socket
+for l in multi-user.target.wants/ssh.service sshd.service sockets.target.wants/ssh.socket; do
+  [ -e "/etc/systemd/system/$l" ] || [ -L "/etc/systemd/system/$l" ] && fail "/etc/systemd/system/$l is still there"
+done
+set_unit enable waveos-password-guard.service
+set_unit enable waveos-password-guard.path
+umount $IMGROOT && rmdir $IMGROOT
+# the SysV links follow (stock keeps them in step with ssh.service; systemd itself ignores them)
+_SKIP_SYSTEMD_NATIVE=1 update-rc.d ssh disable >/dev/null 2>&1 || fail "update-rc.d ssh disable failed"
+ls /etc/rc[2-5].d/S??ssh >/dev/null 2>&1 && fail "SysV links still start ssh"
+rm -f /etc/ssh/sshd_config.d/01-waveos-default-password.conf   # written by the build boots
 
 echo "== emulator pieces"
 for stamp in /usr/lib/modules/*/.cp0emu; do       # the emulator's own kernel modules

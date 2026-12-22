@@ -42,7 +42,8 @@ class Canvas:
         if not s:
             return
         if "\n" in s:                       # multi-line: let PIL lay it out
-            self.d.text(xy, s, font=T.font(kind, size), fill=fill, anchor=anchor)
+            fnt = T.font(kind, size)
+            self.d.text(xy, T.drawable(fnt, s), font=fnt, fill=fill, anchor=anchor)
             return
         m, dx, dy = T.text_sprite(s, kind, size, anchor)
         fill = tuple(fill) if not isinstance(fill, str) else fill

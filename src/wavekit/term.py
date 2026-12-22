@@ -752,22 +752,24 @@ class TermScreen(ui.Screen):
     def _draw_bar(self, img):
         bar = Image.new("RGB", (W, BAR_H), (9, 11, 19))
         d = ImageDraw.Draw(bar)
-        f = T.font("medium", 9)
+        f, fs = T.font("medium", 9), T.font("regular", 9)
+        st = sysinfo.status_text()
+        right = W - 4 - T.text_w(fs, st) - 10           # tabs stop short of the clock
         tabs = self.sessions
         x = 4
+        share = max(44, (right - x) // max(1, len(tabs)) - 12)   # equal room for each tab
         for i, s in enumerate(tabs):
-            t = (s.title_override or s.title)[:18]
+            t = T.ellipsize(f, s.title_override or s.title, share)
             tw = T.text_w(f, t)
+            if x + tw + 8 > right:
+                break
             if i == self.cur:
                 bar.paste(T.hgradient(tw + 8, 1, T.CYAN, T.VIOLET), (x, BAR_H - 1))
                 d.text((x + 4, 0), t, font=f, fill=T.TEXT)
             else:
                 d.text((x + 4, 0), t, font=f, fill=T.FAINT)
             x += tw + 12
-            if x > W - 90:
-                break
-        st = sysinfo.status_text()
-        d.text((W - 4, 0), st, font=T.font("regular", 9), fill=T.DIM, anchor="ra")
+        d.text((W - 4, 0), st, font=fs, fill=T.DIM, anchor="ra")
         img.paste(bar, (0, 0))
 
     def _draw_scroll_marker(self, img, s):

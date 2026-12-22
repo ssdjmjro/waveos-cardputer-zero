@@ -275,9 +275,89 @@ def sudo(args, password=None):
                                          "try again", "no password was provided"))
 
 
+# Written by the WAVE OS password guard (/usr/lib/waveos/password-guard): accounts whose password
+# is still a default or easy to guess. SSH takes keys only until it is changed.
+WEAK_STATE = "/run/waveos/default-password"
+WEAK_GUESSES = ("raspberry", "pi")
+_PW_ERRORS = ("bad password", "longer password", "too similar", "too simple", "palindrome",
+              "case changes only", "is the same", "do not match", "rotated", "not enough")
+
+
+def has_default_password(user):
+    try:
+        with open(WEAK_STATE) as f:
+            return user in {line.strip() for line in f}
+    except OSError:
+        return False
+
+
+def passwd(old, new):
+    """Change your own password with passwd(1). -> (ok, message, wrong_current)"""
+    import pty, select, signal, time
+    env = dict(os.environ, LC_ALL="C", LANG="C")     # English prompts and messages
+    try:
+        pid, fd = pty.fork()
+    except OSError as e:
+        return False, str(e), False
+    if pid == 0:                                     # the child only replaces itself
+        try:
+            os.execve("/usr/bin/passwd", ["passwd"], env)
+        finally:
+            os._exit(127)
+    answers, buf, extra_prompt = [old, new, new], b"", False
+    deadline = time.monotonic() + 40
+    try:
+        while time.monotonic() < deadline:
+            if not select.select([fd], [], [], 0.5)[0]:
+                continue
+            try:
+                chunk = os.read(fd, 1024)
+            except OSError:
+                break                       # passwd closed its terminal: it has finished
+            if not chunk:
+                break
+            buf += chunk
+            if buf.rsplit(b"\n", 1)[-1].strip().lower().endswith(b"password:"):
+                if not answers:             # asked again: it refused what we gave it
+                    extra_prompt = True
+                    break
+                os.write(fd, answers.pop(0).encode() + b"\n")
+                buf += b"\n"
+    finally:
+        status = None
+        try:
+            for _ in range(20):                      # it may still be writing the new password
+                done, st = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status = st
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(pid, signal.SIGKILL)
+                status = os.waitpid(pid, 0)[1]
+        except OSError:
+            pass
+        os.close(fd)
+    ok = (not extra_prompt and status is not None and os.WIFEXITED(status)
+          and os.WEXITSTATUS(status) == 0)
+    if ok:                  # passwd itself says it worked (any quality warning was only that)
+        return True, "Password changed", False
+    lines = [l.strip() for l in buf.decode(errors="replace").splitlines()
+             if l.strip() and not l.strip().lower().endswith("password:")]
+    for l in lines:
+        if any(e in l.lower() for e in _PW_ERRORS):
+            msg = l.split(":", 1)[1].strip() if l.upper().startswith("BAD PASSWORD:") else l
+            return False, msg[:1].upper() + msg[1:].rstrip("."), False
+    wrong = any("manipulation error" in l.lower() or "authentication failure" in l.lower()
+                for l in lines)
+    return False, "Wrong current password" if wrong else (lines[-1] if lines else "passwd failed"), wrong
+
+
 class DeviceSsh(ui.Screen):
     title, icon = "This device", "ippanel"
-    hints = (("S", "SSH on/off"), ("Q", "QR"), ("Esc", "Back"))
+    hints = (("S", "SSH on/off"), ("P", "Password"), ("Q", "QR"), ("Esc", "Back"))
+
+    busy = None          # "Turning SSH on…" while systemctl works (a few seconds on the device)
 
     def on_show(self):
         self.refresh()
@@ -285,21 +365,32 @@ class DeviceSsh(ui.Screen):
     def refresh(self):
         self.ip = sysinfo.ip_address()
         self.user = getpass.getuser()
-        try:
-            self.active = subprocess.run(["systemctl", "is-active", "ssh"], capture_output=True,
-                                         text=True, timeout=5).stdout.strip() == "active"
+        try:    # the socket counts too: it keeps port 22 open and starts sshd on demand
+            out = subprocess.run(["systemctl", "is-active", "ssh.service", "ssh.socket"],
+                                 capture_output=True, text=True, timeout=5).stdout.split()
+            # "reloading": the password guard just told sshd to read its settings again
+            self.active = any(st in ("active", "reloading", "activating") for st in out)
         except Exception:
             self.active = False
+        self.weak = has_default_password(self.user)
         self.invalidate()
 
     def toggle(self, password=None):
+        if self.busy:
+            return
         act = "disable" if self.active else "enable"
-        self.app.toast("Turning SSH " + ("off…" if self.active else "on…"))
+        self.busy = "Turning SSH " + ("off…" if self.active else "on…")
+        self.invalidate()
+        if act == "enable":     # host keys first: a fresh image has none until SSH is first used
+            args = ["sh", "-c", "ssh-keygen -A >/dev/null && systemctl enable --now ssh.service"]
+        else:
+            args = ["systemctl", "disable", "--now", "ssh.socket", "ssh.service"]
 
         def work():
-            ok, wants = sudo(["systemctl", act, "--now", "ssh"], password)
+            ok, wants = sudo(args, password)
 
             def done():
+                self.busy = None
                 if ok:
                     self.app.toast("SSH " + ("on" if act == "enable" else "off"))
                 elif wants:
@@ -313,9 +404,52 @@ class DeviceSsh(ui.Screen):
             self.app.call_soon(done)
         threading.Thread(target=work, daemon=True).start()
 
+    def change_password(self):
+        """New password twice; the current one is asked for unless it is still a default."""
+        def ask_new(current):
+            self.app.push(ui.TextInput("Password", "New password:", password=True, icon="key",
+                                       on_done=lambda new: new and ask_again(current, new)))
+
+        def ask_again(current, new):
+            self.app.push(ui.TextInput("Password", "Type it again:", password=True, icon="key",
+                                       on_done=lambda again: again and run(current, new, again)))
+
+        def run(current, new, again):
+            if again != new:
+                self.app.toast("The two passwords differ")
+                return
+            self.app.toast("Changing password…", 4)
+            olds = [current] if current is not None else list(WEAK_GUESSES) + [self.user]
+
+            def work():
+                ok, msg = False, "passwd failed"
+                for old in olds:
+                    ok, msg, wrong = passwd(old, new)
+                    if ok or not wrong:
+                        break
+                self.app.call_soon(lambda: (self.app.toast(msg, 2.6), self.refresh()))
+                if ok:      # the password guard notices the change within seconds: show it then
+                    import time
+                    for _ in range(30):
+                        if not has_default_password(self.user):
+                            break
+                        time.sleep(0.5)
+                    self.app.call_soon(self.refresh)
+                    time.sleep(2.5)     # and once more after it has had sshd reload
+                    self.app.call_soon(self.refresh)
+            threading.Thread(target=work, daemon=True).start()
+
+        if self.weak:
+            ask_new(None)
+        else:
+            self.app.push(ui.TextInput("Password", "Current password:", password=True, icon="key",
+                                       on_done=lambda cur: cur and ask_new(cur)))
+
     def on_key(self, k):
         if k.char in ("s", "S"):
             self.toggle()
+        elif k.char in ("p", "P"):
+            self.change_password()
         elif k.char in ("q", "Q") and self.ip:
             self.app.push(ui.QRScreen("Connect", f"ssh://{self.user}@{self.ip}", f"ssh {self.user}@{self.ip}"))
         elif k.is_("esc", "backspace"):
@@ -325,9 +459,9 @@ class DeviceSsh(ui.Screen):
         c.background()
         c.header(self.title, self.icon)
         y = ui.HEADER + 10
-        dot = T.GREEN if self.active else T.RED
+        dot = T.AMBER if self.busy else T.GREEN if self.active else T.RED
         c.rect((14, y + 4, 22, y + 12), 4, fill=dot)
-        c.text((30, y), "SSH server " + ("running" if self.active else "off"), "medium", 13)
+        c.text((30, y), self.busy or "SSH server " + ("running" if self.active else "off"), "medium", 13)
         y += 26
         c.text((14, y), "From your computer:", "regular", 11, T.DIM)
         y += 16
@@ -335,7 +469,11 @@ class DeviceSsh(ui.Screen):
         c.gradient_outline((10, y, ui.W - 10, y + 26), 5, 1, (10, 12, 22))
         c.text((20, y + 13), cmd, "mono", 12, T.TEXT, "lm")
         y += 36
-        c.text((14, y), f"Host name: {socket.gethostname()}", "regular", 11, T.DIM)
+        if self.weak:
+            c.text((14, y), "Default password: SSH takes keys only", "medium", 11, T.AMBER)
+            c.text((14, y + 15), "Press P to set your own", "regular", 11, T.DIM)
+        else:
+            c.text((14, y), f"Host name: {socket.gethostname()}", "regular", 11, T.DIM)
         c.footer(self.hints)
 
 
