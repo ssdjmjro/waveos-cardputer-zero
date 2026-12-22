@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Build waveos-zero_<ver>_arm64.deb: WAVE apps, theme and home screen for the CardputerZero OS.
+
+Works on the stock M5 image too (it only adds files; the launcher theme is applied with
+dpkg-divert so removing the package restores the stock look).
+"""
+import os, shutil, subprocess, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VERSION = "1.3.0"
+APPLAUNCH_BASE = "0.6.111"     # the APPLaunch release launcher/ builds the WAVE home screen from
+STAGE = os.path.join(ROOT, "build", "pkg")
+OUTDIR = os.path.join(ROOT, "dist")
+
+APPS = [
+    # id, Name, icon glyph, Comment
+    ("terminal", "Terminal", "Shell with tabs, small fonts, link QR and phone paste"),
+    ("ssh", "SSH", "Saved hosts, keys and this device's SSH"),
+    ("ir", "IR", "Universal remote, TV off, learn, sniff, library, macros"),
+    ("claude", "Claude Code", "Claude Code coding agent"),
+    ("gemini", "Gemini", "Gemini CLI coding agent"),
+]
+# APPLaunch reserves the label "SSH" for its built-in app: use a distinct label
+LABEL = {"ssh": "SSH Hosts"}
+
+CONTROL = f"""Package: waveos-zero
+Version: {VERSION}
+Section: misc
+Priority: optional
+Architecture: arm64
+Maintainer: WAVE OS <waveos@localhost>
+Depends: python3, python3-pil, python3-pyte, python3-qrcode, openssh-client, curl, xz-utils,
+ fonts-spleen | fonts-terminus-otb, fonts-inter
+Suggests: v4l-utils
+Description: WAVE OS apps and look for the CardputerZero
+ Terminal, SSH, IR (universal remote, TV off, learning, sniffer, 9000-remote library,
+ macros), Claude Code and Gemini front ends, plus the WAVE launcher theme and its
+ vertical-list home screen (APPLaunch 0.6.111 with a list in place of the carousel).
+"""
+
+POSTINST = r"""#!/bin/sh
+set -e
+IMG=/usr/share/APPLaunch/share/images
+THEME=/usr/share/waveos/theme/applaunch
+BIN=/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
+BASE=@BASE@        # APPLaunch release the WAVE home screen is built from
+
+stock_version() { dpkg-query -W -f='${Version}' applaunch 2>/dev/null | sed 's/-.*//'; }
+wave_home_active() { dpkg-divert --list "$BIN" 2>/dev/null | grep -q waveos-zero; }
+restart_launchers() {    # APPLaunch is a systemd user service: restart it for logged-in users
+  [ -z "$WAVEOS_NO_RESTART" ] || return 0
+  for uid in $(ls /run/user 2>/dev/null); do
+    u=$(id -nu "$uid" 2>/dev/null) || continue
+    systemctl --user -M "$u@" daemon-reload >/dev/null 2>&1 || true
+    systemctl --user -M "$u@" try-restart APPLaunch.service >/dev/null 2>&1 || true
+  done
+}
+use_stock_home() {       # hand the home screen back to the installed APPLaunch
+  wave_home_active || return 0
+  rm -f "$BIN"
+  dpkg-divert --package waveos-zero --quiet --remove --rename "$BIN"
+}
+
+# M5's launcher updater (Settings) installed a different APPLaunch: its own home screen matches
+# its files, WAVE's list is built for $BASE. A WAVE OS update for that release brings it back.
+if [ "$1" = triggered ]; then
+  v=$(stock_version)
+  if [ -n "$v" ] && [ "$v" != "$BASE" ] && wave_home_active; then
+    use_stock_home
+    echo "waveos-zero: APPLaunch $v installed, using its home screen (WAVE's is built for $BASE)"
+    restart_launchers
+  fi
+  exit 0
+fi
+
+if [ "$1" = configure ] && [ -d "$IMG" ] && [ -d "$THEME" ]; then
+  for f in "$THEME"/*.png; do
+    n=$(basename "$f")
+    [ -e "$IMG/$n" ] || [ -e "$IMG/$n.stock" ] || continue
+    dpkg-divert --package waveos-zero --quiet --add --rename --divert "$IMG/$n.stock" "$IMG/$n"
+    cp -f "$f" "$IMG/$n"
+  done
+fi
+# WAVE home screen: APPLaunch $BASE built from source with a vertical list
+if [ "$1" = configure ] && [ -e "$BIN" -o -e "$BIN.stock" ] && [ -x /usr/lib/waveos/applaunch-wave ]; then
+  v=$(stock_version)
+  if [ -z "$v" ] || [ "$v" = "$BASE" ]; then
+    dpkg-divert --package waveos-zero --quiet --add --rename --divert "$BIN.stock" "$BIN"
+    install -m 0755 /usr/lib/waveos/applaunch-wave "$BIN.new"
+    mv -f "$BIN.new" "$BIN"
+  else
+    use_stock_home
+    echo "waveos-zero: APPLaunch $v is installed, keeping its home screen (WAVE's is built for $BASE)"
+  fi
+fi
+if [ "$1" = configure ]; then
+  /usr/lib/waveos/waveos-defaults || true
+fi
+# WAVE apps run as the desktop user, who cannot write __pycache__ here: precompile once so
+# every app start skips recompiling (about 0.5 s per launch on the device)
+if [ "$1" = configure ]; then
+  python3 -m compileall -q -j 0 /usr/lib/waveos/wavekit /usr/lib/waveos/waveapps >/dev/null 2>&1 || true
+fi
+# IR: let the desktop user send/receive without sudo
+if [ -d /etc/udev/rules.d ]; then udevadm control --reload 2>/dev/null || true; udevadm trigger --subsystem-match=lirc 2>/dev/null || true; fi
+# The stock image starts two servers that hand a root shell to anyone on the same network, no
+# password asked: adbd (ADB, TCP 5555) and "fio --server" (TCP 8765). Turn them off, once: if the
+# owner turns ADB back on later ("sudo systemctl enable --now adbd"), that choice is kept.
+HARDENED=/var/lib/waveos/network-services-off
+if [ "$1" = configure ] && [ ! -e "$HARDENED" ]; then
+  for u in adbd.service fio.service; do
+    systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl is-active --quiet "$u" 2>/dev/null || continue
+    now=--now
+    # installing over "adb shell": stopping adbd now would kill this very install
+    if [ "$u" = adbd.service ] && grep -q '/adbd\.service' /proc/$$/cgroup 2>/dev/null; then now=""; fi
+    systemctl disable $now "$u" >/dev/null 2>&1 || true
+    if [ -n "$now" ]; then when=""; else when=" from the next restart"; fi
+    echo "waveos-zero: turned off $u$when (it gave a root shell to anyone on the same network)"
+  done
+  mkdir -p /var/lib/waveos
+  : > "$HARDENED"
+fi
+if [ "$1" = configure ]; then
+  restart_launchers
+fi
+exit 0
+"""
+
+PRERM = r"""#!/bin/sh
+set -e
+IMG=/usr/share/APPLaunch/share/images
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+  for d in $(dpkg-divert --list waveos-zero 2>/dev/null | sed -n 's/^diversion of \(.*\) to .* by waveos-zero$/\1/p'); do
+    rm -f "$d"
+    dpkg-divert --package waveos-zero --quiet --remove --rename "$d"
+  done
+fi
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+  find /usr/lib/waveos -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+fi
+exit 0
+"""
+
+UDEV = 'SUBSYSTEM=="lirc", GROUP="video", MODE="0660"\n'
+
+DESKTOP = """[Desktop Entry]
+Type=Application
+Name={name}
+Comment={comment}
+Exec=/usr/bin/wave-app {id}
+Icon=share/images/waveos-{id}.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+"""
+
+
+def copytree(src, dst):
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), dirs_exist_ok=True)
+
+
+def main():
+    if os.path.exists(STAGE):
+        shutil.rmtree(STAGE)
+    lib = os.path.join(STAGE, "usr/lib/waveos")
+    copytree(os.path.join(ROOT, "src/wavekit"), os.path.join(lib, "wavekit"))
+    copytree(os.path.join(ROOT, "src/waveapps"), os.path.join(lib, "waveapps"))
+    os.makedirs(os.path.join(STAGE, "usr/bin"))
+    shutil.copy(os.path.join(ROOT, "bin/wave-app"), os.path.join(STAGE, "usr/bin/wave-app"))
+    os.chmod(os.path.join(STAGE, "usr/bin/wave-app"), 0o755)
+    for short in ("wave-ir",):
+        p = os.path.join(STAGE, "usr/bin", short)
+        with open(p, "w") as f:
+            f.write('#!/bin/sh\nexec /usr/bin/wave-app ir "$@"\n')
+        os.chmod(p, 0o755)
+
+    theme = os.path.join(ROOT, "build/theme")
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "theme/make_theme.py"), theme])
+    share = os.path.join(STAGE, "usr/share/waveos")
+    copytree(os.path.join(theme, "share/waveos"), share)
+    copytree(os.path.join(theme, "applaunch/images"), os.path.join(share, "theme/applaunch"))
+    ir = os.path.join(ROOT, "build/ir")
+    if os.path.exists(os.path.join(ir, "universal.json")):
+        os.makedirs(os.path.join(share, "ir"), exist_ok=True)
+        shutil.copy(os.path.join(ir, "universal.json"), os.path.join(share, "ir"))
+        copytree(os.path.join(ir, "irdb"), os.path.join(share, "ir/irdb"))
+        # entry counts per folder, so the app never walks 4600 folders on the device
+        import json
+        root = os.path.join(share, "ir/irdb")
+        counts, total = {}, 0
+        for d, dirs, files in os.walk(root):
+            rel = os.path.relpath(d, root)
+            counts[rel] = len(dirs) + sum(1 for f in files if f.endswith(".ir"))
+            total += sum(1 for f in files if f.endswith(".ir"))
+        with open(os.path.join(share, "ir/library.json"), "w") as f:
+            json.dump({"remotes": total, "entries": counts}, f, separators=(",", ":"))
+
+    apps_dir = os.path.join(STAGE, "usr/share/APPLaunch/applications")
+    img_dir = os.path.join(STAGE, "usr/share/APPLaunch/share/images")
+    os.makedirs(apps_dir)
+    os.makedirs(img_dir)
+    for app_id, name, comment in APPS:
+        with open(os.path.join(apps_dir, f"waveos-{app_id}.desktop"), "w") as f:
+            f.write(DESKTOP.format(id=app_id, name=LABEL.get(app_id, name), comment=comment))
+        shutil.copy(os.path.join(share, "icons", f"{app_id}.png"), os.path.join(img_dir, f"waveos-{app_id}.png"))
+
+    launcher = os.path.join(ROOT, "build/launcher/M5CardputerZero-APPLaunch")
+    if not os.path.exists(launcher):
+        sys.exit("missing " + launcher + " (build it with launcher/build_in_emu.sh)")
+    shutil.copy(launcher, os.path.join(lib, "applaunch-wave"))
+    os.chmod(os.path.join(lib, "applaunch-wave"), 0o755)
+
+    shutil.copy(os.path.join(ROOT, "src/system/waveos-defaults"), os.path.join(lib, "waveos-defaults"))
+    os.chmod(os.path.join(lib, "waveos-defaults"), 0o755)
+    shutil.copy(os.path.join(ROOT, "src/system/wave-node-install"), os.path.join(lib, "wave-node-install"))
+    os.chmod(os.path.join(lib, "wave-node-install"), 0o755)
+    dropin = os.path.join(STAGE, "usr/lib/systemd/user/APPLaunch.service.d")
+    os.makedirs(dropin)
+    shutil.copy(os.path.join(ROOT, "src/system/applaunch-waveos.conf"), os.path.join(dropin, "waveos.conf"))
+    os.makedirs(os.path.join(STAGE, "etc/udev/rules.d"))
+    with open(os.path.join(STAGE, "etc/udev/rules.d/70-waveos-lirc.rules"), "w") as f:
+        f.write(UDEV)
+
+    deb = os.path.join(STAGE, "DEBIAN")
+    os.makedirs(deb)
+    with open(os.path.join(deb, "control"), "w") as f:
+        f.write(CONTROL)
+    for name, body in (("postinst", POSTINST.replace("@BASE@", APPLAUNCH_BASE)), ("prerm", PRERM)):
+        p = os.path.join(deb, name)
+        with open(p, "w") as f:
+            f.write(body)
+        os.chmod(p, 0o755)
+    # re-check the home screen whenever another package (M5's launcher updater) changes APPLaunch
+    with open(os.path.join(deb, "triggers"), "w") as f:
+        f.write("interest-noawait /usr/share/APPLaunch/bin\n")
+    os.makedirs(OUTDIR, exist_ok=True)
+    out = os.path.join(OUTDIR, f"waveos-zero_{VERSION}_arm64.deb")
+    subprocess.check_call(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", STAGE, out],
+                          stdout=subprocess.DEVNULL)
+    print(out, os.path.getsize(out) // 1024, "KB")
+
+
+if __name__ == "__main__":
+    main()

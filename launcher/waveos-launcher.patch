@@ -1,0 +1,1790 @@
+diff --git a/ext_components/RadioLib/SConstruct b/ext_components/RadioLib/SConstruct
+index a2a2f0e..81dd8cb 100644
+--- a/ext_components/RadioLib/SConstruct
++++ b/ext_components/RadioLib/SConstruct
+@@ -9,7 +9,10 @@ with open(env["PROJECT_TOOL_S"]) as f:
+     exec(f.read())
+ 
+ if "CONFIG_RADIOLIB_COMPONENT_ENABLED" in os.environ:
+-    radiolib = wget_github_commit("https://github.com/jgromes/RadioLib.git", "72dd4f55979094dab3f9e2759e33e35019d21978", True)
++    # WAVE OS: reuse the downloaded copy; the helper fails if it already exists
++    radiolib = os.path.join(os.environ['GIT_REPO_PATH'], 'RadioLib')
++    if not os.path.isdir(os.path.join(radiolib, 'src')):
++        radiolib = wget_github_commit("https://github.com/jgromes/RadioLib.git", "72dd4f55979094dab3f9e2759e33e35019d21978", True)
+ 
+     SRCS = [
+         os.path.join(radiolib, "src", "Hal.cpp"),
+diff --git a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c
+index 1451efe..cf35b0f 100644
+--- a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c
++++ b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c
+@@ -11,6 +11,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <fcntl.h>
++#include <stdbool.h>
+ #include "cp0_lvgl.h"
+ #include "../cp0_display_screenshot_contract.hpp"
+ #include <pthread.h>
+@@ -46,6 +48,36 @@ static int find_st7789v_fbdev(char *dev_path, size_t buf_size)
+     return 0;
+ }
+ 
++/* WAVE OS: the panel's fbdev (DRM mipi-dbi on the device, virtio-gpu in the emulator)
++ * collects mmap writes with deferred I/O and pushes them to the glass only every 50 ms, so
++ * animations stutter however fast LVGL renders. fsync() on the framebuffer flushes the
++ * pending pages immediately: once per refresh that actually drew something. */
++static int s_fb_sync_fd = -1;
++static bool s_fb_dirty = false;
++
++static void fb_sync_event_cb(lv_event_t *e)
++{
++    lv_event_code_t code = lv_event_get_code(e);
++    if (code == LV_EVENT_FLUSH_FINISH) {
++        s_fb_dirty = true;
++    } else if (code == LV_EVENT_REFR_READY && s_fb_dirty) {
++        s_fb_dirty = false;
++        if (s_fb_sync_fd >= 0)
++            fsync(s_fb_sync_fd);
++    }
++}
++
++static void enable_fb_sync(lv_display_t *disp, const char *device)
++{
++    if (getenv("WAVE_NO_FB_SYNC"))
++        return;
++    s_fb_sync_fd = open(device, O_RDWR | O_CLOEXEC);
++    if (s_fb_sync_fd < 0)
++        return;
++    lv_display_add_event_cb(disp, fb_sync_event_cb, LV_EVENT_FLUSH_FINISH, NULL);
++    lv_display_add_event_cb(disp, fb_sync_event_cb, LV_EVENT_REFR_READY, NULL);
++}
++
+ void init_freambuffer_disp()
+ {
+     static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -110,6 +142,7 @@ void init_freambuffer_disp()
+     setenv("LV_LINUX_FBDEV_DEVICE", device, 1);
+     printf("Using framebuffer device: %s\n", device);
+     lv_linux_fbdev_set_file(disp, device);
++    enable_fb_sync(disp, device);
+     if(0)
+         lv_linux_fbdev_set_force_refresh(disp, true);
+ 
+diff --git a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_keyboard.c b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_keyboard.c
+index db9651e..0533a09 100644
+--- a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_keyboard.c
++++ b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_keyboard.c
+@@ -269,6 +269,10 @@ static void update_leds(struct kbd_ctx *kc) {
+ /* ============================================================
+  *  Enqueue
+  * ============================================================ */
++/* WAVE OS: wakes the LVGL loop so the key is handled now, not at the next input poll.
++ * Weak: programs built without the app runner simply keep polling. */
++extern void cp0_lvgl_input_ready(void) __attribute__((weak));
++
+ static void enqueue_key(const struct key_item *src) {
+     struct key_item item = *src;
+     item.flage = 0;
+@@ -286,6 +290,8 @@ static void enqueue_key(const struct key_item *src) {
+           item.key_code, kbd_state_name(item.key_state), item.sym_name,
+           utf8_dbg, item.codepoint, item.mods, LVGL_RUN_FLAGE, cp0_esc_state_read());
+     (void)cp0_keyboard_queue_push(&item);
++    if (cp0_lvgl_input_ready)
++        cp0_lvgl_input_ready();
+ }
+ 
+ int cp0_keyboard_inject(uint32_t key_code, int key_state, uint32_t mods)
+diff --git a/ext_components/cp0_lvgl/src/cp0_lvgl_app_runner.cpp b/ext_components/cp0_lvgl/src/cp0_lvgl_app_runner.cpp
+index 75c641d..f69db07 100644
+--- a/ext_components/cp0_lvgl/src/cp0_lvgl_app_runner.cpp
++++ b/ext_components/cp0_lvgl/src/cp0_lvgl_app_runner.cpp
+@@ -14,10 +14,12 @@
+ #include "cp0_runner_shutdown.hpp"
+ #include "hal_lvgl_bsp.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cerrno>
+ #include <condition_variable>
+ #include <cstdio>
++#include <cstdlib>
+ #include <mutex>
+ #if !defined(__APPLE__)
+ #include <semaphore.h>
+@@ -48,6 +50,30 @@ void post_lvgl_semaphore()
+ #endif
+ }
+ 
++/* WAVE OS: keys are read the moment they arrive instead of on the next 33 ms input poll,
++ * and the display/animation timers run at up to 60 fps instead of 30: both halve the time
++ * from a key press to the first moving frame and double the frames of every animation. */
++constexpr uint32_t kFramePeriodMs = 16;
++std::atomic<bool> input_pending{false};
++
++void read_input_now()
++{
++    for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev)) {
++        lv_timer_t *timer = lv_indev_get_read_timer(indev);
++        if (timer) lv_timer_ready(timer);
++    }
++}
++
++void set_frame_period()
++{
++    if (getenv("WAVE_30FPS")) return;
++    if (lv_display_t *display = lv_display_get_default())
++        if (lv_timer_t *timer = lv_display_get_refr_timer(display))
++            lv_timer_set_period(timer, kFramePeriodMs);
++    if (lv_timer_t *timer = lv_anim_get_timer())
++        lv_timer_set_period(timer, kFramePeriodMs);
++}
++
+ void resume_cb(void *)
+ {
+     cp0::invoke_resume_callback([] { post_lvgl_semaphore(); });
+@@ -148,6 +174,13 @@ void cp0_lvgl_wake()
+     post_lvgl_semaphore();
+ }
+ 
++/* Any thread: a key event was queued for the keypad input device. */
++extern "C" void cp0_lvgl_input_ready(void)
++{
++    input_pending.store(true, std::memory_order_release);
++    post_lvgl_semaphore();
++}
++
+ int cp0_lvgl_run(Cp0LvglRunOptions options)
+ {
+     {
+@@ -222,10 +255,13 @@ int cp0_lvgl_run(Cp0LvglRunOptions options)
+             }
+         }
+ 
++        set_frame_period();
+         lv_obj_invalidate(lv_screen_active());
+         lv_refr_now(nullptr);
+ 
+         while (!options.should_quit || !options.should_quit()) {
++            if (input_pending.exchange(false, std::memory_order_acq_rel))
++                read_input_now();
+             uint32_t milliseconds = lv_timer_handler();
+             if (options.should_quit && options.should_quit())
+                 break;
+diff --git a/ext_components/cp0_lvgl/src/ui_app_page.cpp b/ext_components/cp0_lvgl/src/ui_app_page.cpp
+index fc9d9f1..b1ec224 100644
+--- a/ext_components/cp0_lvgl/src/ui_app_page.cpp
++++ b/ext_components/cp0_lvgl/src/ui_app_page.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <algorithm>
+ #include "ui_app_page.hpp"
+ #include "cp0_callback_contract.hpp"
+ #include "cp0_pointer_lifecycle.hpp"
+@@ -345,7 +346,7 @@ void AppTopBarTitleComponent::on_create(lv_obj_t *obj)
+     lv_obj_add_event_cb(label_, child_delete_cb, LV_EVENT_DELETE, this);
+     lv_obj_set_size(label_, LV_PCT(100), LV_PCT(100));
+     lv_label_set_long_mode(label_, LV_LABEL_LONG_DOT);
+-    lv_obj_set_style_text_color(label_, lv_color_hex(0xCCAA00), 0);
++    lv_obj_set_style_text_color(label_, lv_color_hex(0x40E8FF), 0);
+     lv_obj_set_style_text_font(label_, &lv_font_montserrat_14, 0);
+     lv_obj_set_style_text_align(label_, LV_TEXT_ALIGN_LEFT, 0);
+     lv_label_set_text(label_, title_.c_str());
+@@ -377,15 +378,6 @@ bool AppTopBarTitleComponent::resources_ready() const
+ 
+ namespace {
+ 
+-void configure_status_component(lv_obj_t *obj, const lv_image_dsc_t *background)
+-{
+-    lv_obj_set_style_radius(obj, 0, 0);
+-    lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+-    lv_obj_set_style_bg_image_src(obj, background, 0);
+-    lv_obj_set_style_border_width(obj, 0, 0);
+-    lv_obj_set_style_pad_all(obj, 0, 0);
+-}
+-
+ lv_obj_t *create_centered_status_label(lv_obj_t *obj)
+ {
+     lv_obj_t *label = lv_label_create(obj);
+@@ -400,7 +392,7 @@ lv_obj_t *create_centered_status_label(lv_obj_t *obj)
+ } // namespace
+ 
+ AppTopBarTimeComponent::AppTopBarTimeComponent()
+-    : AppTopBarComponent("cp0.time", 40)
++    : AppTopBarComponent("cp0.time", 38)
+ {
+ }
+ 
+@@ -411,10 +403,14 @@ AppTopBarTimeComponent::~AppTopBarTimeComponent()
+ 
+ void AppTopBarTimeComponent::on_create(lv_obj_t *obj)
+ {
+-    configure_status_component(obj, &cp0_status_time_background);
++    (void)&cp0_status_time_background;
+     label_ = create_centered_status_label(obj);
+-    if (label_)
++    if (label_) {
+         lv_obj_add_event_cb(label_, child_delete_cb, LV_EVENT_DELETE, this);
++        lv_obj_align(label_, LV_ALIGN_RIGHT_MID, 0, 0);
++        lv_obj_set_style_text_font(label_, &lv_font_montserrat_14, 0);
++        lv_obj_set_style_text_color(label_, lv_color_hex(0xF2F5FF), 0);
++    }
+ }
+ 
+ void AppTopBarTimeComponent::child_delete_cb(lv_event_t *event)
+@@ -444,7 +440,7 @@ bool AppTopBarTimeComponent::resources_ready() const
+ }
+ 
+ AppTopBarBatteryComponent::AppTopBarBatteryComponent()
+-    : AppTopBarComponent("cp0.battery", 36)
++    : AppTopBarComponent("cp0.battery", 72)
+ {
+ }
+ 
+@@ -456,45 +452,50 @@ AppTopBarBatteryComponent::~AppTopBarBatteryComponent()
+ 
+ void AppTopBarBatteryComponent::on_create(lv_obj_t *obj)
+ {
+-    configure_status_component(obj, &cp0_status_battery_background);
++    // WAVE OS: a drawn battery (outline + level fill + nub) and the percentage, no pill.
++    (void)&cp0_status_battery_background;
++    lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
++    lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++    lv_obj_set_style_pad_column(obj, 4, 0);
++
++    label_ = lv_label_create(obj);
++    if (label_) {
++        lv_obj_add_event_cb(label_, child_delete_cb, LV_EVENT_DELETE, this);
++        lv_obj_set_style_text_font(label_, &lv_font_montserrat_12, 0);
++        lv_obj_set_style_text_color(label_, lv_color_hex(0xB8C0D6), 0);
++        lv_label_set_text(label_, "--");
++    }
+ 
+     battery_bar_ = lv_bar_create(obj);
+     if (!battery_bar_) return;
+     lv_obj_add_event_cb(battery_bar_, child_delete_cb, LV_EVENT_DELETE, this);
+-    lv_bar_set_value(battery_bar_, 96, LV_ANIM_OFF);
+-    lv_bar_set_start_value(battery_bar_, 0, LV_ANIM_OFF);
+-    lv_obj_set_size(battery_bar_, 33, 14);
+-    lv_obj_set_align(battery_bar_, LV_ALIGN_CENTER);
+-    lv_obj_set_style_radius(battery_bar_, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(battery_bar_, lv_color_hex(0x484847),
+-                              LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_opa(battery_bar_, LV_OPA_TRANSP,
+-                            LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_radius(battery_bar_, 0, LV_PART_INDICATOR | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(battery_bar_, lv_color_hex(0x66CC33),
+-                              LV_PART_INDICATOR | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_opa(battery_bar_, LV_OPA_TRANSP,
+-                            LV_PART_INDICATOR | LV_STATE_DEFAULT);
+-
+-    charge_wave_ = lv_obj_create(obj);
++    lv_bar_set_range(battery_bar_, 0, 100);
++    lv_bar_set_value(battery_bar_, 0, LV_ANIM_OFF);
++    lv_obj_set_size(battery_bar_, 21, 11);
++    lv_obj_add_flag(battery_bar_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
++    lv_obj_set_style_margin_right(battery_bar_, 2, 0);          // room for the nub
++    lv_obj_set_style_radius(battery_bar_, 3, LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(battery_bar_, LV_OPA_TRANSP, LV_PART_MAIN);
++    lv_obj_set_style_border_width(battery_bar_, 1, LV_PART_MAIN);
++    lv_obj_set_style_border_color(battery_bar_, lv_color_hex(0x9AA3BD), LV_PART_MAIN);
++    lv_obj_set_style_border_opa(battery_bar_, LV_OPA_80, LV_PART_MAIN);
++    lv_obj_set_style_pad_all(battery_bar_, 2, LV_PART_MAIN);
++    lv_obj_set_style_radius(battery_bar_, 1, LV_PART_INDICATOR);
++    lv_obj_set_style_bg_opa(battery_bar_, LV_OPA_COVER, LV_PART_INDICATOR);
++    lv_obj_set_style_bg_color(battery_bar_, lv_color_hex(0xF2F5FF), LV_PART_INDICATOR);
++
++    charge_wave_ = lv_obj_create(battery_bar_);                  // the battery nub
+     if (!charge_wave_) return;
+     lv_obj_add_event_cb(charge_wave_, child_delete_cb, LV_EVENT_DELETE, this);
+-    lv_obj_set_size(charge_wave_, 8, 14);
+-    lv_obj_set_pos(charge_wave_, -8, 1);
++    lv_obj_remove_style_all(charge_wave_);
++    lv_obj_add_flag(charge_wave_, LV_OBJ_FLAG_IGNORE_LAYOUT);
++    lv_obj_set_size(charge_wave_, 2, 5);
++    lv_obj_align(charge_wave_, LV_ALIGN_RIGHT_MID, 5, 0);
++    lv_obj_set_style_radius(charge_wave_, 1, 0);
++    lv_obj_set_style_bg_opa(charge_wave_, LV_OPA_80, 0);
++    lv_obj_set_style_bg_color(charge_wave_, lv_color_hex(0x9AA3BD), 0);
+     lv_obj_clear_flag(charge_wave_, static_cast<lv_obj_flag_t>(
+         LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_set_style_radius(charge_wave_, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(charge_wave_, lv_color_hex(0xFFF176),
+-                              LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_opa(charge_wave_, 190, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_border_width(charge_wave_, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_add_flag(charge_wave_, LV_OBJ_FLAG_HIDDEN);
+-
+-    label_ = create_centered_status_label(obj);
+-    if (label_) {
+-        lv_obj_add_event_cb(label_, child_delete_cb, LV_EVENT_DELETE, this);
+-        lv_obj_move_foreground(label_);
+-    }
+ }
+ 
+ void AppTopBarBatteryComponent::child_delete_cb(lv_event_t *event)
+@@ -517,10 +518,16 @@ void AppTopBarBatteryComponent::update(const cp0_battery_info_t &battery)
+         return;
+     }
+     int charge = battery.soc < 0 ? 0 : (battery.soc > 100 ? 100 : battery.soc);
+-    char text[16];
+-    std::snprintf(text, sizeof(text), "%d%%", charge);
+-    lv_label_set_text(label_, text);
+     const bool charging = (battery.flags & 1) != 0;
++    char text[24];
++    std::snprintf(text, sizeof(text), charging ? LV_SYMBOL_CHARGE " %d%%" : "%d%%", charge);
++    lv_label_set_text(label_, text);
++    if (battery_bar_) {
++        lv_bar_set_value(battery_bar_, std::max(charge, 8), LV_ANIM_OFF);   // never an empty sliver
++        const uint32_t fill = charging ? 0x40E8FF : charge <= 10 ? 0xFF5C7A
++                            : charge <= 20 ? 0xFFB547 : 0xF2F5FF;
++        lv_obj_set_style_bg_color(battery_bar_, lv_color_hex(fill), LV_PART_INDICATOR);
++    }
+     set_charging(charging);
+     set_low_battery_blink(charge < 3);
+ }
+@@ -539,34 +546,10 @@ void AppTopBarBatteryComponent::blink_cb(void *object, int32_t opacity)
+ void AppTopBarBatteryComponent::set_charging(bool charging)
+ {
+     if (!obj() || !battery_bar_ || !label_ || !charge_wave_) return;
+-    lv_obj_set_style_bg_opa(obj(), LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_opa(battery_bar_, LV_OPA_TRANSP,
+-                            LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_opa(battery_bar_, LV_OPA_TRANSP,
+-                            LV_PART_INDICATOR | LV_STATE_DEFAULT);
+-    lv_obj_set_style_text_color(label_, lv_color_hex(charging ? 0xFFF2A8 : 0xFFFFFF),
+-                                LV_PART_MAIN | LV_STATE_DEFAULT);
+-
+-    if (charging == charging_) return;
++    // Charging shows as a cyan fill and a bolt in the text; no looping animation, so an
++    // idle screen costs no redraws.
++    lv_obj_set_style_text_color(label_, lv_color_hex(charging ? 0x40E8FF : 0xB8C0D6), 0);
+     charging_ = charging;
+-    if (!charging) {
+-        lv_anim_del(charge_wave_, nullptr);
+-        lv_obj_set_x(charge_wave_, -8);
+-        lv_obj_add_flag(charge_wave_, LV_OBJ_FLAG_HIDDEN);
+-        return;
+-    }
+-
+-    lv_obj_clear_flag(charge_wave_, LV_OBJ_FLAG_HIDDEN);
+-    lv_obj_move_foreground(label_);
+-    lv_anim_t animation;
+-    lv_anim_init(&animation);
+-    lv_anim_set_var(&animation, charge_wave_);
+-    lv_anim_set_values(&animation, -8, 36);
+-    lv_anim_set_time(&animation, 850);
+-    lv_anim_set_repeat_count(&animation, LV_ANIM_REPEAT_INFINITE);
+-    lv_anim_set_path_cb(&animation, lv_anim_path_linear);
+-    lv_anim_set_exec_cb(&animation, reinterpret_cast<lv_anim_exec_xcb_t>(lv_obj_set_x));
+-    lv_anim_start(&animation);
+ }
+ 
+ void AppTopBarBatteryComponent::set_low_battery_blink(bool enabled)
+@@ -608,7 +591,7 @@ bool AppTopBarBatteryComponent::resources_ready() const
+ }
+ 
+ AppTopBarNetworkComponent::AppTopBarNetworkComponent()
+-    : AppTopBarComponent("cp0.network", 28, 15)
++    : AppTopBarComponent("cp0.network", 22, 15)
+ {
+ }
+ 
+@@ -628,21 +611,23 @@ void AppTopBarNetworkComponent::on_create(lv_obj_t *obj)
+     if (!ethernet_image_) return;
+     lv_obj_add_event_cb(ethernet_image_, child_delete_cb, LV_EVENT_DELETE, this);
+     lv_image_set_src(ethernet_image_, &cp0_status_ethernet);
++    lv_obj_set_style_image_recolor(ethernet_image_, lv_color_hex(0xF2F5FF), 0);
++    lv_obj_set_style_image_recolor_opa(ethernet_image_, LV_OPA_COVER, 0);
+ 
+-    static constexpr int HEIGHTS[] = {6, 9, 12, 15};
++    static constexpr int HEIGHTS[] = {4, 7, 10, 13};
+     wifi_panel_ = lv_obj_create(obj);
+     if (!wifi_panel_) return;
+     lv_obj_add_event_cb(wifi_panel_, child_delete_cb, LV_EVENT_DELETE, this);
+     lv_obj_remove_style_all(wifi_panel_);
+-    lv_obj_set_size(wifi_panel_, 22, 15);
++    lv_obj_set_size(wifi_panel_, 18, 13);
+     for (int index = 0; index < 4; ++index) {
+         wifi_bars_[index] = lv_obj_create(wifi_panel_);
+         if (!wifi_bars_[index]) return;
+         lv_obj_add_event_cb(wifi_bars_[index], child_delete_cb, LV_EVENT_DELETE, this);
+-        lv_obj_set_size(wifi_bars_[index], 4, HEIGHTS[index]);
+-        lv_obj_set_pos(wifi_bars_[index], index * 6, 15 - HEIGHTS[index]);
+-        lv_obj_set_style_radius(wifi_bars_[index], 2, 0);
+-        lv_obj_set_style_bg_color(wifi_bars_[index], lv_color_hex(0x4D4D4D), 0);
++        lv_obj_set_size(wifi_bars_[index], 3, HEIGHTS[index]);
++        lv_obj_set_pos(wifi_bars_[index], index * 5, 13 - HEIGHTS[index]);
++        lv_obj_set_style_radius(wifi_bars_[index], 1, 0);
++        lv_obj_set_style_bg_color(wifi_bars_[index], lv_color_hex(0x2A3550), 0);
+         lv_obj_set_style_border_width(wifi_bars_[index], 0, 0);
+         lv_obj_clear_flag(wifi_bars_[index], LV_OBJ_FLAG_SCROLLABLE);
+     }
+@@ -672,13 +657,13 @@ void AppTopBarNetworkComponent::refresh()
+     for (int index = 0; index < 4; ++index) {
+         bool active = status.connected && status.signal >= THRESHOLDS[index];
+         lv_obj_set_style_bg_color(wifi_bars_[index],
+-                                  lv_color_hex(active ? 0x33CC33 : 0x4D4D4D), 0);
++                                  lv_color_hex(active ? 0xF2F5FF : 0x2E3650), 0);
+     }
+     if (status.ethernet) lv_obj_remove_flag(ethernet_image_, LV_OBJ_FLAG_HIDDEN);
+     else lv_obj_add_flag(ethernet_image_, LV_OBJ_FLAG_HIDDEN);
+     if (status.connected) lv_obj_remove_flag(wifi_panel_, LV_OBJ_FLAG_HIDDEN);
+     else lv_obj_add_flag(wifi_panel_, LV_OBJ_FLAG_HIDDEN);
+-    set_width(status.ethernet && status.connected ? 54 :
++    set_width(status.ethernet && status.connected ? 48 :
+               (status.ethernet ? 28 : recommended_width()));
+     set_visible(status.connected || status.ethernet);
+ }
+@@ -734,7 +719,7 @@ lv_obj_t *UIAppTopBar::create(lv_obj_t *parent)
+     lv_obj_set_flex_align(container_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                           LV_FLEX_ALIGN_CENTER);
+     lv_obj_set_style_pad_hor(container_, 5, 0);
+-    lv_obj_set_style_pad_column(container_, 4, 0);
++    lv_obj_set_style_pad_column(container_, 7, 0);
+     lv_obj_clear_flag(container_, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE |
+                                                               LV_OBJ_FLAG_SCROLLABLE));
+ 
+@@ -761,11 +746,28 @@ lv_obj_t *UIAppTopBar::create(lv_obj_t *parent)
+                                                                     LV_OBJ_FLAG_SCROLLABLE));
+     lv_obj_add_flag(custom_container_, LV_OBJ_FLAG_HIDDEN);
+ 
+-    if (!network_->mount(container_) || !time_->mount(container_) ||
+-        !battery_->mount(container_)) {
++    // WAVE OS: Wi-Fi, battery, then the time at the far right.
++    if (!network_->mount(container_) || !battery_->mount(container_) ||
++        !time_->mount(container_)) {
+         lv_obj_delete(container_);
+         return nullptr;
+     }
++
++    // WAVE OS: a hairline under the bar, cyan fading through violet to nothing.
++    if (lv_obj_t *rule = lv_obj_create(container_)) {
++        lv_obj_remove_style_all(rule);
++        lv_obj_add_flag(rule, LV_OBJ_FLAG_IGNORE_LAYOUT);
++        lv_obj_clear_flag(rule, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE |
++                                                           LV_OBJ_FLAG_SCROLLABLE));
++        lv_obj_set_size(rule, 320, 1);
++        lv_obj_set_pos(rule, -5, height_ - 1);       // container has 5 px side padding
++        lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
++        lv_obj_set_style_bg_color(rule, lv_color_hex(0x40E8FF), 0);
++        lv_obj_set_style_bg_grad_color(rule, lv_color_hex(0x9C6EFF), 0);
++        lv_obj_set_style_bg_grad_dir(rule, LV_GRAD_DIR_HOR, 0);
++        lv_obj_set_style_bg_main_opa(rule, 150, 0);
++        lv_obj_set_style_bg_grad_opa(rule, 0, 0);
++    }
+     lv_obj_add_flag(container_, LV_OBJ_FLAG_HIDDEN);
+     return container_;
+ }
+diff --git a/projects/APPLaunch/config_defaults.mk b/projects/APPLaunch/config_defaults.mk
+index ca1e8a9..909b052 100644
+--- a/projects/APPLaunch/config_defaults.mk
++++ b/projects/APPLaunch/config_defaults.mk
+@@ -117,3 +117,6 @@ CONFIG_EVENTPP_ENABLED=y
+ # CONFIG_RADIOLIB_COMPONENT_ENABLED=y
+ CONFIG_APPLAUNCH_LINUX_CP0=y
+ CONFIG_UTILITIES_ENABLED=y
++CONFIG_RADIOLIB_COMPONENT_ENABLED=y
++CONFIG_V9_5_LV_DEF_REFR_PERIOD=16
++CONFIG_V9_5_LV_DRAW_SW_DRAW_UNIT_CNT=2
+diff --git a/projects/APPLaunch/main/SConstruct b/projects/APPLaunch/main/SConstruct
+index a220c76..e7da628 100644
+--- a/projects/APPLaunch/main/SConstruct
++++ b/projects/APPLaunch/main/SConstruct
+@@ -158,6 +158,9 @@ if ('CONFIG_APPLAUNCH_LINUX_X86_SDL2' in os.environ or
+ if 'CONFIG_APPLAUNCH_LINUX_CP0' in os.environ:
+     REQUIREMENTS += ['cp0_lvgl']
+     REQUIREMENTS += ['input', 'xkbcommon', 'udev']
++    # native on-device build: system headers (as the cross build does via its sysroot)
++    lvgl_component['INCLUDE'] += ['/usr/include/freetype2', '/usr/include/libpng16']
++    REQUIREMENTS += ['freetype']
+ 
+ if 'CONFIG_APPLAUNCH_MAC_CROSS_CP0' in os.environ:
+     lvgl_component['DEFINITIONS'] += ['-D_REENTRANT']
+diff --git a/projects/APPLaunch/main/ui/builtin_app_registry.cpp b/projects/APPLaunch/main/ui/builtin_app_registry.cpp
+index 597329f..3ef5cbd 100644
+--- a/projects/APPLaunch/main/ui/builtin_app_registry.cpp
++++ b/projects/APPLaunch/main/ui/builtin_app_registry.cpp
+@@ -172,10 +172,29 @@ void launcher_append_enabled_builtin_apps(std::list<app> &apps)
+     }
+ }
+ 
++// WAVE OS: its own apps lead the list, in this order.
++static int wave_app_order(const app &item)
++{
++    static const char *const kWaveApps[] = {"terminal", "ssh", "ir", "claude", "gemini"};
++    const std::string prefix = "/usr/bin/wave-app ";
++    if (item.Exec.compare(0, prefix.size(), prefix) != 0) return -1;
++    const std::string name = item.Exec.substr(prefix.size());
++    for (int i = 0; i < 5; ++i)
++        if (name == kWaveApps[i]) return i;
++    return 5;
++}
++
+ void launcher_sort_app_display_order(std::list<app> &apps)
+ {
+     constexpr int installable_app_order = std::numeric_limits<int>::max();
+     apps.sort([](const app &left, const app &right) {
++        const int left_wave = wave_app_order(left);
++        const int right_wave = wave_app_order(right);
++        if (left_wave >= 0 || right_wave >= 0) {
++            if (left_wave < 0) return false;
++            if (right_wave < 0) return true;
++            return left_wave < right_wave;
++        }
+         const int left_order = launcher_builtin_app_display_order(left.Name);
+         const int right_order = launcher_builtin_app_display_order(right.Name);
+         const int normalized_left = left_order >= 0 ? left_order : installable_app_order;
+diff --git a/projects/APPLaunch/main/ui/home_icon_buffer_pool.cpp b/projects/APPLaunch/main/ui/home_icon_buffer_pool.cpp
+index f6182b7..92edc84 100644
+--- a/projects/APPLaunch/main/ui/home_icon_buffer_pool.cpp
++++ b/projects/APPLaunch/main/ui/home_icon_buffer_pool.cpp
+@@ -22,6 +22,49 @@ uint8_t rounded_byte(float value)
+     return static_cast<uint8_t>(std::clamp(value + 0.5f, 0.0f, 255.0f));
+ }
+ 
++// WAVE OS: exact area-weighted (box filter) downscale with premultiplied
++// alpha. Bilinear reads only 4 source pixels per output pixel, which drops and
++// shimmers thin glyph strokes when a 100 px icon is reduced to list size.
++lv_color32_t sample_area(const lv_draw_buf_t &source, uint32_t output_x,
++                         uint32_t output_y, uint32_t output_size)
++{
++    const float scale_x = static_cast<float>(source.header.w) / output_size;
++    const float scale_y = static_cast<float>(source.header.h) / output_size;
++    const float x_begin = output_x * scale_x;
++    const float x_end = x_begin + scale_x;
++    const float y_begin = output_y * scale_y;
++    const float y_end = y_begin + scale_y;
++    const int32_t max_x = source.header.w - 1;
++    const int32_t max_y = source.header.h - 1;
++
++    float alpha = 0.0f, red = 0.0f, green = 0.0f, blue = 0.0f, area = 0.0f;
++    for (int32_t sy = static_cast<int32_t>(y_begin); sy < y_end && sy <= max_y; ++sy) {
++        const float wy = std::min<float>(sy + 1, y_end) - std::max<float>(sy, y_begin);
++        if (wy <= 0.0f) continue;
++        const auto *row = static_cast<const lv_color32_t *>(lv_draw_buf_goto_xy(&source, 0, sy));
++        for (int32_t sx = static_cast<int32_t>(x_begin); sx < x_end && sx <= max_x; ++sx) {
++            const float wx = std::min<float>(sx + 1, x_end) - std::max<float>(sx, x_begin);
++            if (wx <= 0.0f) continue;
++            const float w = wx * wy;
++            const float a = w * row[sx].alpha;
++            alpha += a;
++            red += a * row[sx].red;
++            green += a * row[sx].green;
++            blue += a * row[sx].blue;
++            area += w;
++        }
++    }
++    lv_color32_t result{};
++    if (area <= 0.0f) return result;
++    result.alpha = rounded_byte(alpha / area);
++    if (alpha > 0.0f) {
++        result.red = rounded_byte(red / alpha);
++        result.green = rounded_byte(green / alpha);
++        result.blue = rounded_byte(blue / alpha);
++    }
++    return result;
++}
++
+ lv_color32_t sample_bilinear(const lv_draw_buf_t &source, uint32_t output_x,
+                              uint32_t output_y, uint32_t output_size)
+ {
+@@ -147,11 +190,13 @@ HomeIconBufferPool::decode_and_prepare(const std::string &path, uint32_t size)
+ 
+     DrawBufferPtr output(
+         lv_draw_buf_create(size, size, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO));
++    const bool downscale_by_area = source->header.w >= 2 * size && source->header.h >= 2 * size;
+     if (output) {
+         for (uint32_t y = 0; y < size; ++y) {
+             auto *row = static_cast<lv_color32_t *>(lv_draw_buf_goto_xy(output.get(), 0, y));
+             for (uint32_t x = 0; x < size; ++x)
+-                row[x] = sample_bilinear(*source, x, y, size);
++                row[x] = downscale_by_area ? sample_area(*source, x, y, size)
++                                           : sample_bilinear(*source, x, y, size);
+         }
+     }
+     lv_image_decoder_close(&decoder);
+diff --git a/projects/APPLaunch/main/ui/launch.h b/projects/APPLaunch/main/ui/launch.h
+index 1b7509b..6fecf0b 100644
+--- a/projects/APPLaunch/main/ui/launch.h
++++ b/projects/APPLaunch/main/ui/launch.h
+@@ -68,6 +68,7 @@ public:
+     std::size_t app_count() const;
+     std::size_t current_app_index() const;
+     const app *carousel_slot_app(size_t slot) const;
++    const app *app_at_index(int index) const;
+     void launch_app();
+ 
+ private:
+@@ -85,14 +86,13 @@ private:
+     void applications_reload();
+     void rebuild_builtin_apps();
+     int normalized_app_index(int index) const;
+-    const app *app_at_index(int index) const;
+ 
+     static void lv_go_back_home(void *arg) noexcept;
+     static void esc_force_home_cb(void *user_data) noexcept;
+     static void app_registry_changed_cb(void *user_data) noexcept;
+ 
+     std::weak_ptr<UILaunchPage> launch_page_;
+-    int current_app = 2;
++    int current_app = 0;  // WAVE OS: list starts at the top
+     AppDirectoryWatcher app_directory_watcher_;
+     EscUiWatchdog esc_ui_watchdog_;
+     LauncherPageLifecycleModel page_lifecycle_;
+diff --git a/projects/APPLaunch/main/ui/launcher_media_osd.cpp b/projects/APPLaunch/main/ui/launcher_media_osd.cpp
+index 32d0991..8e5b0c0 100644
+--- a/projects/APPLaunch/main/ui/launcher_media_osd.cpp
++++ b/projects/APPLaunch/main/ui/launcher_media_osd.cpp
+@@ -14,7 +14,7 @@ constexpr lv_coord_t kWidth = 190;
+ constexpr lv_coord_t kHeight = 82;
+ constexpr uint32_t kBackgroundColor = 0x20242C;
+ constexpr uint32_t kBarBackgroundColor = 0x555C66;
+-constexpr uint32_t kAccentColor = 0xF2C94C;
++constexpr uint32_t kAccentColor = 0x40E8FF;
+ constexpr uint32_t kTextColor = 0xFFFFFF;
+ 
+ void center_osd(lv_obj_t *obj)
+diff --git a/projects/APPLaunch/main/ui/launcher_toast.cpp b/projects/APPLaunch/main/ui/launcher_toast.cpp
+index 2fd1433..96823e8 100644
+--- a/projects/APPLaunch/main/ui/launcher_toast.cpp
++++ b/projects/APPLaunch/main/ui/launcher_toast.cpp
+@@ -13,7 +13,7 @@
+ namespace {
+ 
+ constexpr uint32_t kShowDurationMs = 1500;
+-constexpr uint32_t kBackgroundColor = 0x1F3A5F;
++constexpr uint32_t kBackgroundColor = 0x0C1424;
+ constexpr uint32_t kTextColor = 0xFFFFFF;
+ constexpr lv_coord_t kWidth = 280;
+ constexpr lv_coord_t kHeight = 22;
+@@ -40,9 +40,14 @@ bool LauncherToast::ensure_created() noexcept
+     lv_obj_set_size(container_, kWidth, kHeight);
+     lv_obj_align(container_, LV_ALIGN_TOP_MID, 0, kTopOffset);
+     lv_obj_set_style_bg_color(container_, lv_color_hex(kBackgroundColor), 0);
+-    lv_obj_set_style_bg_opa(container_, LV_OPA_80, 0);
+-    lv_obj_set_style_radius(container_, 6, 0);
+-    lv_obj_set_style_border_width(container_, 0, 0);
++    lv_obj_set_style_bg_opa(container_, LV_OPA_90, 0);
++    lv_obj_set_style_radius(container_, 5, 0);
++    /* WAVE OS: glass toast with a thin violet edge. */
++    lv_obj_set_style_bg_grad_color(container_, lv_color_hex(0x1A1238), 0);
++    lv_obj_set_style_bg_grad_dir(container_, LV_GRAD_DIR_HOR, 0);
++    lv_obj_set_style_border_width(container_, 1, 0);
++    lv_obj_set_style_border_color(container_, lv_color_hex(0x9C6EFF), 0);
++    lv_obj_set_style_border_opa(container_, LV_OPA_60, 0);
+     lv_obj_set_style_pad_all(container_, 0, 0);
+     lv_obj_set_style_shadow_width(container_, 0, 0);
+     lv_obj_clear_flag(container_, LV_OBJ_FLAG_CLICKABLE);
+diff --git a/projects/APPLaunch/main/ui/launcher_ui_app_page.hpp b/projects/APPLaunch/main/ui/launcher_ui_app_page.hpp
+index 9a3e58b..9b4792b 100644
+--- a/projects/APPLaunch/main/ui/launcher_ui_app_page.hpp
++++ b/projects/APPLaunch/main/ui/launcher_ui_app_page.hpp
+@@ -18,7 +18,7 @@ class home_base : public AppPage
+ public:
+     home_base()
+     {
+-        set_page_title("ZERO");
++        set_page_title("WAVE");
+     }
+ 
+     lv_obj_t *content_container() const { return ui_APP_Container; }
+diff --git a/projects/APPLaunch/main/ui/settings/lvgl_components.hpp b/projects/APPLaunch/main/ui/settings/lvgl_components.hpp
+index 702effe..0a20f3f 100644
+--- a/projects/APPLaunch/main/ui/settings/lvgl_components.hpp
++++ b/projects/APPLaunch/main/ui/settings/lvgl_components.hpp
+@@ -8410,10 +8410,14 @@ protected:
+         if (selection_bg_) {
+             lv_obj_set_size(selection_bg_, metric(LayoutMetric::BarW), metric(LayoutMetric::BarH));
+             lv_obj_set_pos(selection_bg_, metric(LayoutMetric::BarX), metric(LayoutMetric::BarY));
+-            lv_obj_set_style_bg_color(selection_bg_, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
++            lv_obj_set_style_bg_color(selection_bg_, lv_color_hex(0x0F3346), LV_PART_MAIN);
++            lv_obj_set_style_bg_grad_color(selection_bg_, lv_color_hex(0x22164A), LV_PART_MAIN);
++            lv_obj_set_style_bg_grad_dir(selection_bg_, LV_GRAD_DIR_HOR, LV_PART_MAIN);
+             lv_obj_set_style_bg_opa(selection_bg_, LV_OPA_COVER, LV_PART_MAIN);
+-            lv_obj_set_style_border_width(selection_bg_, 0, LV_PART_MAIN);
+-            lv_obj_set_style_radius(selection_bg_, 0, LV_PART_MAIN);
++            lv_obj_set_style_border_width(selection_bg_, 1, LV_PART_MAIN);
++            lv_obj_set_style_border_color(selection_bg_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++            lv_obj_set_style_border_opa(selection_bg_, LV_OPA_50, LV_PART_MAIN);
++            lv_obj_set_style_radius(selection_bg_, 5, LV_PART_MAIN);
+             lv_obj_remove_flag(selection_bg_, LV_OBJ_FLAG_CLICKABLE);
+             lv_obj_remove_flag(selection_bg_, LV_OBJ_FLAG_SCROLLABLE);
+         }
+@@ -8471,6 +8475,8 @@ protected:
+         right_arrow_ = lv_img_create(ComponensObj);
+         if (right_arrow_) {
+             lv_img_set_src(right_arrow_, &setting_right_arrow);
++            lv_obj_set_style_image_recolor(right_arrow_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++            lv_obj_set_style_image_recolor_opa(right_arrow_, LV_OPA_COVER, LV_PART_MAIN);
+             lv_image_set_pivot(right_arrow_, 0, 0);
+             lv_image_set_scale(right_arrow_, metric(LayoutMetric::RightArrowScale));
+             lv_obj_update_layout(right_arrow_);
+@@ -8482,6 +8488,8 @@ protected:
+         arrow_up_ = lv_img_create(ComponensObj);
+         if (arrow_up_) {
+             lv_img_set_src(arrow_up_, &setting_red_up);
++            lv_obj_set_style_image_recolor(arrow_up_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++            lv_obj_set_style_image_recolor_opa(arrow_up_, LV_OPA_COVER, LV_PART_MAIN);
+             lv_obj_update_layout(arrow_up_);
+             lv_obj_set_pos(
+                 arrow_up_,
+@@ -8492,6 +8500,8 @@ protected:
+         arrow_down_ = lv_img_create(ComponensObj);
+         if (arrow_down_) {
+             lv_img_set_src(arrow_down_, &setting_red_down);
++            lv_obj_set_style_image_recolor(arrow_down_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++            lv_obj_set_style_image_recolor_opa(arrow_down_, LV_OPA_COVER, LV_PART_MAIN);
+             lv_obj_update_layout(arrow_down_);
+             lv_obj_set_pos(arrow_down_,
+                            metric(LayoutMetric::ValueListX) + metric(LayoutMetric::ValueCenterX) -
+diff --git a/projects/APPLaunch/main/ui/settings/settings_menu_roller.hpp b/projects/APPLaunch/main/ui/settings/settings_menu_roller.hpp
+index 8e62398..e55f268 100644
+--- a/projects/APPLaunch/main/ui/settings/settings_menu_roller.hpp
++++ b/projects/APPLaunch/main/ui/settings/settings_menu_roller.hpp
+@@ -470,10 +470,15 @@ public:
+         lv_obj_set_size(selection_bg, 312, 21);
+         lv_obj_set_pos(selection_bg, 4, 66);
+         selection_bg_base_x_ = lv_obj_get_x(selection_bg);
+-        lv_obj_set_style_bg_color(selection_bg, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
++        // WAVE OS: the same glass pill as the home list.
++        lv_obj_set_style_bg_color(selection_bg, lv_color_hex(0x0F3346), LV_PART_MAIN);
++        lv_obj_set_style_bg_grad_color(selection_bg, lv_color_hex(0x22164A), LV_PART_MAIN);
++        lv_obj_set_style_bg_grad_dir(selection_bg, LV_GRAD_DIR_HOR, LV_PART_MAIN);
+         lv_obj_set_style_bg_opa(selection_bg, LV_OPA_COVER, LV_PART_MAIN);
+-        lv_obj_set_style_border_width(selection_bg, 0, LV_PART_MAIN);
+-        lv_obj_set_style_radius(selection_bg, 0, LV_PART_MAIN);
++        lv_obj_set_style_border_width(selection_bg, 1, LV_PART_MAIN);
++        lv_obj_set_style_border_color(selection_bg, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++        lv_obj_set_style_border_opa(selection_bg, LV_OPA_50, LV_PART_MAIN);
++        lv_obj_set_style_radius(selection_bg, 5, LV_PART_MAIN);
+         lv_obj_remove_flag(selection_bg, LV_OBJ_FLAG_CLICKABLE);
+         lv_obj_remove_flag(selection_bg, LV_OBJ_FLAG_SCROLLABLE);
+ 
+@@ -497,12 +502,16 @@ public:
+         arrow_up_ = lv_img_create(page_container);
+ 
+         lv_img_set_src(arrow_up_, &setting_red_up);
++        lv_obj_set_style_image_recolor(arrow_up_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++        lv_obj_set_style_image_recolor_opa(arrow_up_, LV_OPA_COVER, LV_PART_MAIN);
+         lv_obj_update_layout(arrow_up_);
+         lv_obj_set_pos(arrow_up_, metric(LayoutMetric::LabelCenterX) - lv_obj_get_width(arrow_up_) / 2, 2);
+ 
+         arrow_down_ = lv_img_create(page_container);
+ 
+         lv_img_set_src(arrow_down_, &setting_red_down);
++        lv_obj_set_style_image_recolor(arrow_down_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++        lv_obj_set_style_image_recolor_opa(arrow_down_, LV_OPA_COVER, LV_PART_MAIN);
+         lv_obj_update_layout(arrow_down_);
+         lv_obj_set_pos(arrow_down_, metric(LayoutMetric::LabelCenterX) - lv_obj_get_width(arrow_down_) / 2,
+                        150 - lv_obj_get_height(arrow_down_) - 4);
+diff --git a/projects/APPLaunch/main/ui/settings/settings_submenu_page.cpp b/projects/APPLaunch/main/ui/settings/settings_submenu_page.cpp
+index 1304467..73e7e02 100644
+--- a/projects/APPLaunch/main/ui/settings/settings_submenu_page.cpp
++++ b/projects/APPLaunch/main/ui/settings/settings_submenu_page.cpp
+@@ -845,16 +845,22 @@ void LvSettingRollerPage2::create_ui(lv_obj_t *parent)
+     if (!selection_bg_) return;
+     lv_obj_set_size(selection_bg_, metric(LayoutMetric::PanelW), metric(LayoutMetric::BarH));
+     lv_obj_set_pos(selection_bg_, metric(LayoutMetric::PanelX), metric(LayoutMetric::BarY));
+-    lv_obj_set_style_bg_color(selection_bg_, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
++    lv_obj_set_style_bg_color(selection_bg_, lv_color_hex(0x0F3346), LV_PART_MAIN);
++    lv_obj_set_style_bg_grad_color(selection_bg_, lv_color_hex(0x22164A), LV_PART_MAIN);
++    lv_obj_set_style_bg_grad_dir(selection_bg_, LV_GRAD_DIR_HOR, LV_PART_MAIN);
+     lv_obj_set_style_bg_opa(selection_bg_, LV_OPA_COVER, LV_PART_MAIN);
+-    lv_obj_set_style_border_width(selection_bg_, 0, LV_PART_MAIN);
+-    lv_obj_set_style_radius(selection_bg_, 0, LV_PART_MAIN);
++    lv_obj_set_style_border_width(selection_bg_, 1, LV_PART_MAIN);
++    lv_obj_set_style_border_color(selection_bg_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++    lv_obj_set_style_border_opa(selection_bg_, LV_OPA_50, LV_PART_MAIN);
++    lv_obj_set_style_radius(selection_bg_, 5, LV_PART_MAIN);
+     lv_obj_clear_flag(selection_bg_, LV_OBJ_FLAG_CLICKABLE);
+     lv_obj_clear_flag(selection_bg_, LV_OBJ_FLAG_SCROLLABLE);
+ 
+     right_arrow_ = lv_img_create(utility_obj_);
+     if (right_arrow_) {
+         lv_img_set_src(right_arrow_, &setting_right_arrow);
++        lv_obj_set_style_image_recolor(right_arrow_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++        lv_obj_set_style_image_recolor_opa(right_arrow_, LV_OPA_COVER, LV_PART_MAIN);
+         lv_image_set_pivot(right_arrow_, 0, 0);
+         lv_image_set_scale(right_arrow_, 224);
+         lv_obj_update_layout(right_arrow_);
+@@ -909,6 +915,8 @@ void LvSettingRollerPage2::create_ui(lv_obj_t *parent)
+     arrow_up_ = lv_img_create(utility_obj_);
+     if (arrow_up_) {
+         lv_img_set_src(arrow_up_, &setting_red_up);
++        lv_obj_set_style_image_recolor(arrow_up_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++        lv_obj_set_style_image_recolor_opa(arrow_up_, LV_OPA_COVER, LV_PART_MAIN);
+         lv_obj_update_layout(arrow_up_);
+         lv_obj_set_pos(
+             arrow_up_,
+@@ -920,6 +928,8 @@ void LvSettingRollerPage2::create_ui(lv_obj_t *parent)
+     arrow_down_ = lv_img_create(utility_obj_);
+     if (arrow_down_) {
+         lv_img_set_src(arrow_down_, &setting_red_down);
++        lv_obj_set_style_image_recolor(arrow_down_, lv_color_hex(0x40E8FF), LV_PART_MAIN);
++        lv_obj_set_style_image_recolor_opa(arrow_down_, LV_OPA_COVER, LV_PART_MAIN);
+         lv_obj_update_layout(arrow_down_);
+         lv_obj_set_pos(
+             arrow_down_,
+diff --git a/projects/APPLaunch/main/ui/ui_launch_page.cpp b/projects/APPLaunch/main/ui/ui_launch_page.cpp
+index d4bc519..7143d05 100644
+--- a/projects/APPLaunch/main/ui/ui_launch_page.cpp
++++ b/projects/APPLaunch/main/ui/ui_launch_page.cpp
+@@ -263,6 +263,17 @@ void UILaunchPage::on_owned_obj_deleted(lv_event_t *event) noexcept
+                 carousel_object_deleted = true;
+             }
+         }
++        if (self->list_container_ == target) {
++            self->list_container_ = nullptr;
++            self->list_track_ = nullptr;
++            self->list_highlight_ = nullptr;
++            self->list_divider_ = nullptr;
++            self->list_scrollbar_ = nullptr;
++            self->list_rows_.clear();
++            self->list_keys_.clear();
++            self->list_selected_ = -1;
++            self->list_scroll_ = 0;
++        }
+         if (self->left_arrow_button_ == target) self->left_arrow_button_ = nullptr;
+         if (self->right_arrow_button_ == target) self->right_arrow_button_ = nullptr;
+         if (self->carousel_container_ == target) {
+@@ -317,6 +328,7 @@ void UILaunchPage::refresh_carousel()
+             update_carousel_slot(slot, "", {});
+     }
+     launcher_home_animation::apply_title_overflow(label(kCardCenter), true);
++    refresh_list();
+ }
+ 
+ void UILaunchPage::reload_home_icons(const std::vector<std::string> &icon_paths)
+@@ -328,6 +340,7 @@ void UILaunchPage::reload_home_icons(const std::vector<std::string> &icon_paths)
+     // Keep the old pool alive until every image widget no longer references it.
+     for (size_t slot = 0; slot < launcher_carousel_layout::kPanelCount; ++slot)
+         set_panel_icon(panel(slot), {});
++    clear_list_icons();
+     set_page_slider_range(icon_paths.size(), launch_ ? launch_->current_app_index() : 0);
+     refresh_carousel();
+ }
+diff --git a/projects/APPLaunch/main/ui/ui_launch_page.h b/projects/APPLaunch/main/ui/ui_launch_page.h
+index 0419e2f..5c6964d 100644
+--- a/projects/APPLaunch/main/ui/ui_launch_page.h
++++ b/projects/APPLaunch/main/ui/ui_launch_page.h
+@@ -56,6 +56,14 @@ public:
+                               const std::string &icon);
+     void launch_selected_app();
+ 
++    // WAVE OS vertical list home
++    static constexpr size_t kListRows = 5;   // rows per page (Left/Right jump)
++    void create_list_view(lv_obj_t *parent);
++    void refresh_list();
++    void clear_list_icons();
++    void list_move(int delta);
++    void list_intro();
++
+ protected:
+     std::array<lv_obj_t *, kLauncherCarouselElementCount> carousel_elements_ = {};
+ 
+@@ -138,4 +146,25 @@ private:
+     std::shared_ptr<bool> carousel_alive_ = std::make_shared<bool>(true);
+     bool home_key_registered_ = false;
+     bool active_navigation_moves_next_ = false;
++
++    struct ListRow
++    {
++        lv_obj_t *box = nullptr;
++        lv_obj_t *tile = nullptr;
++        lv_obj_t *icon = nullptr;
++        lv_obj_t *name = nullptr;
++    };
++    void rebuild_list_rows();
++    void update_list_selection(bool animate);
++    int32_t list_row_y(int index) const;
++    lv_obj_t *list_container_ = nullptr;
++    lv_obj_t *list_track_ = nullptr;
++    lv_obj_t *list_highlight_ = nullptr;
++    lv_obj_t *list_divider_ = nullptr;
++    lv_obj_t *list_scrollbar_ = nullptr;
++    std::vector<ListRow> list_rows_;
++    std::vector<std::string> list_keys_;
++    int list_boundary_ = -1;
++    int list_selected_ = -1;
++    int32_t list_scroll_ = 0;
+ };
+diff --git a/projects/APPLaunch/main/ui/ui_launch_page_carousel_view.cpp b/projects/APPLaunch/main/ui/ui_launch_page_carousel_view.cpp
+index 2cb3429..78cacaf 100644
+--- a/projects/APPLaunch/main/ui/ui_launch_page_carousel_view.cpp
++++ b/projects/APPLaunch/main/ui/ui_launch_page_carousel_view.cpp
+@@ -346,6 +346,15 @@ void UILaunchPage::create_app_container(lv_obj_t *parent)
+     lv_obj_add_event_cb(left_arrow_button_, on_owned_obj_deleted, LV_EVENT_DELETE, this);
+     lv_obj_add_event_cb(right_arrow_button_, on_owned_obj_deleted, LV_EVENT_DELETE, this);
+     launcher_home_animation::apply_title_overflow(carousel_elements_[kTitleCenter], true);
++    // WAVE OS: the carousel stays alive but hidden; the vertical list replaces it.
++    lv_obj_add_flag(carousel_container_, LV_OBJ_FLAG_HIDDEN);
++    if (list_container_) {
++        clear_list_icons();
++        lv_obj_delete(list_container_);
++        list_container_ = nullptr;
++    }
++    create_list_view(parent);
++    refresh_list();
+     if (!home_key_registered_ && screen()) {
+         lv_obj_add_event_cb(screen(), on_home_key, (lv_event_code_t)LV_EVENT_KEYBOARD, this);
+         home_key_registered_ = true;
+diff --git a/projects/APPLaunch/main/ui/ui_launch_page_input.cpp b/projects/APPLaunch/main/ui/ui_launch_page_input.cpp
+index 841cd56..4297d6c 100644
+--- a/projects/APPLaunch/main/ui/ui_launch_page_input.cpp
++++ b/projects/APPLaunch/main/ui/ui_launch_page_input.cpp
+@@ -88,30 +88,32 @@ void UILaunchPage::handle_home_key(lv_event_t *event)
+         switch (code)
+         {
+         case KEY_UP:
++            if (navigation_.keyboard_navigation_enabled()) {
++                audio_play_switch();
++                list_move(-1);
++            }
+             break;
+ 
+         case KEY_DOWN:
++            if (navigation_.keyboard_navigation_enabled()) {
++                audio_play_switch();
++                list_move(1);
++            }
+             break;
+ 
+         case KEY_LEFT:
+-        {
+-            if (navigation_.keyboard_navigation_enabled())
+-            {
++            if (navigation_.keyboard_navigation_enabled()) {
+                 audio_play_switch();
+-                switch_right();
++                list_move(-static_cast<int>(kListRows));
+             }
+-        }
+-        break;
++            break;
+ 
+         case KEY_RIGHT:
+-        {
+-            if (navigation_.keyboard_navigation_enabled())
+-            {
++            if (navigation_.keyboard_navigation_enabled()) {
+                 audio_play_switch();
+-                switch_left();
++                list_move(static_cast<int>(kListRows));
+             }
+-        }
+-        break;
++            break;
+ 
+         default:
+             break;
+diff --git a/projects/APPLaunch/main/ui/ui_launch_page_list_view.cpp b/projects/APPLaunch/main/ui/ui_launch_page_list_view.cpp
+new file mode 100644
+index 0000000..ba0231c
+--- /dev/null
++++ b/projects/APPLaunch/main/ui/ui_launch_page_list_view.cpp
+@@ -0,0 +1,446 @@
++/*
++ * SPDX-FileCopyrightText: 2026 M5Stack Technology CO LTD
++ * SPDX-FileCopyrightText: 2026 WAVE OS
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++// WAVE OS home: an animated vertical app list in place of the carousel.
++//
++// The carousel widgets still exist (hidden) so the rest of the launcher keeps
++// working; the list reads and moves the same Launch selection, so Enter,
++// launching and returning home behave exactly as before.
++//
++// Every app is a row on a "track" taller than the viewport. Moving the
++// selection glides a highlight pill to the new row and scrolls the track so the
++// selection stays near the middle. Only a few small objects move, which keeps
++// redraws cheap for the device's software renderer.
++
++#include "ui_launch_page.h"
++
++#include "launch.h"
++#include "launcher_platform.hpp"
++
++#include <algorithm>
++
++namespace {
++
++constexpr int32_t kViewW = 320;
++constexpr int32_t kViewH = 150;
++constexpr int32_t kRowH = 30;
++constexpr int32_t kRowX = 6;
++constexpr int32_t kRowW = kViewW - 2 * kRowX - 6;   // room for the scrollbar
++constexpr int32_t kDividerH = 20;
++constexpr int32_t kTopPad = 4;
++constexpr uint32_t kIconSize = 18;
++constexpr int32_t kTileSize = 24;
++
++constexpr uint32_t kMoveMs = 160;
++constexpr uint32_t kScrollMs = 200;
++constexpr uint32_t kIntroMs = 320;
++constexpr uint32_t kIntroStaggerMs = 45;
++
++constexpr uint32_t kCyan = 0x40E8FF;
++constexpr uint32_t kViolet = 0x9C6EFF;
++constexpr uint32_t kText = 0xF2F5FF;
++constexpr uint32_t kDim = 0x7D869C;
++constexpr uint32_t kPillLeft = 0x0F3346;
++constexpr uint32_t kPillRight = 0x22164A;
++
++void plain(lv_obj_t *obj)
++{
++    lv_obj_remove_style_all(obj);
++    lv_obj_clear_flag(obj, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
++}
++
++void exec_y(void *var, int32_t v)
++{
++    lv_obj_set_y(static_cast<lv_obj_t *>(var), v);
++}
++
++// Grows/shrinks the object symmetrically around its centre (negative = smaller).
++void exec_grow(void *var, int32_t v)
++{
++    lv_obj_set_style_transform_height(static_cast<lv_obj_t *>(var), v, 0);
++}
++
++void exec_opa(void *var, int32_t v)
++{
++    lv_obj_set_style_opa(static_cast<lv_obj_t *>(var), static_cast<lv_opa_t>(v), 0);
++}
++
++// v: 0 -> 256 progress. Rows drift in from the right while fading in.
++void exec_slide(void *var, int32_t v)
++{
++    auto *obj = static_cast<lv_obj_t *>(var);
++    lv_obj_set_style_translate_x(obj, (28 * (256 - v)) / 256, 0);
++    lv_obj_set_style_opa(obj, static_cast<lv_opa_t>(std::clamp<int32_t>(v, 0, 255)), 0);
++}
++
++// Animate from `from` to `to`, replacing any running animation of the same
++// object/property.
++void animate(lv_obj_t *obj, lv_anim_exec_xcb_t exec, int32_t from, int32_t to, uint32_t ms,
++             lv_anim_path_cb_t path = lv_anim_path_ease_out, uint32_t delay = 0)
++{
++    if (!obj) return;
++    lv_anim_delete(obj, exec);
++    if (from == to && delay == 0) {
++        exec(obj, to);
++        return;
++    }
++    exec(obj, from);
++    lv_anim_t a;
++    lv_anim_init(&a);
++    lv_anim_set_var(&a, obj);
++    lv_anim_set_exec_cb(&a, exec);
++    lv_anim_set_values(&a, from, to);
++    lv_anim_set_duration(&a, ms);
++    lv_anim_set_delay(&a, delay);
++    lv_anim_set_path_cb(&a, path);
++    lv_anim_start(&a);
++}
++
++// A held key repeats faster than a glide lasts: while one glide is still running the
++// next is shorter, so the highlight keeps pace with the key instead of trailing behind.
++uint32_t glide_ms(lv_obj_t *obj, uint32_t ms)
++{
++    return lv_anim_get(obj, exec_y) ? ms * 3 / 5 : ms;
++}
++
++int32_t style_y(lv_obj_t *obj)
++{
++    return lv_obj_get_style_y(obj, LV_PART_MAIN);
++}
++
++bool is_front_app(const app *item)
++{
++    if (!item) return false;
++    if (item->Exec.rfind("/usr/bin/wave-app ", 0) == 0) return true;
++    return item->Name == "Settings" || item->Name == "Store";
++}
++
++std::string app_key(const app *item)
++{
++    return item ? item->Name + "\n" + item->Exec + "\n" + item->Icon : std::string();
++}
++
++lv_obj_t *edge_fade(lv_obj_t *parent, bool top)
++{
++    lv_obj_t *fade = lv_obj_create(parent);
++    plain(fade);
++    lv_obj_set_size(fade, kViewW, 10);
++    lv_obj_set_align(fade, top ? LV_ALIGN_TOP_MID : LV_ALIGN_BOTTOM_MID);
++    lv_obj_set_style_bg_opa(fade, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_color(fade, lv_color_black(), 0);
++    lv_obj_set_style_bg_grad_color(fade, lv_color_black(), 0);
++    lv_obj_set_style_bg_grad_dir(fade, LV_GRAD_DIR_VER, 0);
++    lv_obj_set_style_bg_main_opa(fade, top ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
++    lv_obj_set_style_bg_grad_opa(fade, top ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
++    return fade;
++}
++
++void style_tile(lv_obj_t *tile, bool on)
++{
++    lv_obj_set_style_bg_color(tile, lv_color_hex(on ? 0x15405A : 0x1B2133), 0);
++    lv_obj_set_style_bg_grad_color(tile, lv_color_hex(on ? 0x2A1C5E : 0x0E111B), 0);
++    lv_obj_set_style_border_color(tile, lv_color_hex(on ? kCyan : 0xFFFFFF), 0);
++    lv_obj_set_style_border_opa(tile, on ? LV_OPA_70 : 22, 0);
++}
++
++} // namespace
++
++void UILaunchPage::create_list_view(lv_obj_t *parent)
++{
++    if (!parent || list_container_) return;
++
++    lv_obj_t *box = lv_obj_create(parent);
++    if (!box) return;
++    plain(box);
++    lv_obj_set_size(box, kViewW, kViewH);
++    lv_obj_set_align(box, LV_ALIGN_CENTER);
++    list_container_ = box;
++    lv_obj_add_event_cb(box, on_owned_obj_deleted, LV_EVENT_DELETE, this);
++
++    list_track_ = lv_obj_create(box);
++    plain(list_track_);
++    lv_obj_set_width(list_track_, kViewW);
++    lv_obj_set_pos(list_track_, 0, 0);
++
++    // The highlight pill sits behind the rows, on the track, so it scrolls with them.
++    list_highlight_ = lv_obj_create(list_track_);
++    plain(list_highlight_);
++    lv_obj_set_size(list_highlight_, kRowW, kRowH - 2);
++    lv_obj_set_x(list_highlight_, kRowX);
++    lv_obj_set_style_radius(list_highlight_, 5, 0);
++    lv_obj_set_style_bg_opa(list_highlight_, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_color(list_highlight_, lv_color_hex(kPillLeft), 0);
++    lv_obj_set_style_bg_grad_color(list_highlight_, lv_color_hex(kPillRight), 0);
++    lv_obj_set_style_bg_grad_dir(list_highlight_, LV_GRAD_DIR_HOR, 0);
++    lv_obj_set_style_border_width(list_highlight_, 1, 0);
++    lv_obj_set_style_border_color(list_highlight_, lv_color_hex(kCyan), 0);
++    lv_obj_set_style_border_opa(list_highlight_, LV_OPA_50, 0);
++
++    lv_obj_t *accent = lv_obj_create(list_highlight_);
++    plain(accent);
++    lv_obj_set_size(accent, 3, kRowH - 14);
++    lv_obj_set_align(accent, LV_ALIGN_LEFT_MID);
++    lv_obj_set_x(accent, 5);
++    lv_obj_set_style_radius(accent, 2, 0);
++    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_color(accent, lv_color_hex(kCyan), 0);
++    lv_obj_set_style_bg_grad_color(accent, lv_color_hex(kViolet), 0);
++    lv_obj_set_style_bg_grad_dir(accent, LV_GRAD_DIR_VER, 0);
++
++    lv_obj_t *chevron = lv_label_create(list_highlight_);
++    lv_label_set_text(chevron, LV_SYMBOL_RIGHT);
++    lv_obj_set_align(chevron, LV_ALIGN_RIGHT_MID);
++    lv_obj_set_x(chevron, -9);
++    lv_obj_set_style_text_color(chevron, lv_color_hex(kCyan), 0);
++
++    // "MORE APPS" divider between the WAVE apps (+ Settings, Store) and the rest.
++    list_divider_ = lv_obj_create(list_track_);
++    plain(list_divider_);
++    lv_obj_set_size(list_divider_, kRowW, kDividerH);
++    lv_obj_set_x(list_divider_, kRowX);
++    lv_obj_add_flag(list_divider_, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *divider_text = lv_label_create(list_divider_);
++    lv_label_set_text(divider_text, "MORE APPS");
++    lv_obj_set_align(divider_text, LV_ALIGN_LEFT_MID);
++    lv_obj_set_x(divider_text, 12);
++    lv_obj_set_style_text_color(divider_text, lv_color_hex(0x5C6680), 0);
++    lv_obj_set_style_text_letter_space(divider_text, 1, 0);
++    if (lv_font_t *small = launcher_fonts().get("Montserrat-Bold.ttf", 12, LV_FREETYPE_FONT_STYLE_BOLD))
++        lv_obj_set_style_text_font(divider_text, small, 0);
++    lv_obj_t *rule = lv_obj_create(list_divider_);
++    plain(rule);
++    lv_obj_set_size(rule, kRowW - 112, 1);
++    lv_obj_set_align(rule, LV_ALIGN_LEFT_MID);
++    lv_obj_set_x(rule, 104);
++    lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_color(rule, lv_color_hex(0x2E3A58), 0);
++    lv_obj_set_style_bg_grad_color(rule, lv_color_black(), 0);
++    lv_obj_set_style_bg_grad_dir(rule, LV_GRAD_DIR_HOR, 0);
++
++    edge_fade(box, true);
++    edge_fade(box, false);
++
++    list_scrollbar_ = lv_obj_create(box);
++    plain(list_scrollbar_);
++    lv_obj_set_width(list_scrollbar_, 3);
++    lv_obj_set_x(list_scrollbar_, kViewW - 5);
++    lv_obj_set_style_radius(list_scrollbar_, 2, 0);
++    lv_obj_set_style_bg_opa(list_scrollbar_, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_color(list_scrollbar_, lv_color_hex(kCyan), 0);
++    lv_obj_set_style_bg_grad_color(list_scrollbar_, lv_color_hex(kViolet), 0);
++    lv_obj_set_style_bg_grad_dir(list_scrollbar_, LV_GRAD_DIR_VER, 0);
++    lv_obj_add_flag(list_scrollbar_, LV_OBJ_FLAG_HIDDEN);
++
++    list_rows_.clear();
++    list_keys_.clear();
++    list_boundary_ = -1;
++    list_selected_ = -1;
++    list_scroll_ = 0;
++}
++
++int32_t UILaunchPage::list_row_y(int index) const
++{
++    int32_t y = kTopPad + index * kRowH;
++    if (list_boundary_ >= 0 && index >= list_boundary_) y += kDividerH;
++    return y;
++}
++
++void UILaunchPage::rebuild_list_rows()
++{
++    for (ListRow &row : list_rows_)
++        if (row.box) lv_obj_delete(row.box);
++    list_rows_.clear();
++    list_keys_.clear();
++
++    const int count = launch_ ? static_cast<int>(launch_->app_count()) : 0;
++    list_boundary_ = -1;
++    for (int i = 0; i < count; ++i) {
++        if (!is_front_app(launch_->app_at_index(i))) {
++            if (i > 0) list_boundary_ = i;
++            break;
++        }
++    }
++
++    lv_font_t *font = launcher_fonts().get("Montserrat-Bold.ttf", 15, LV_FREETYPE_FONT_STYLE_BOLD);
++    list_rows_.resize(static_cast<size_t>(count));
++    for (int i = 0; i < count; ++i) {
++        const app *item = launch_->app_at_index(i);
++        ListRow &row = list_rows_[static_cast<size_t>(i)];
++        row.box = lv_obj_create(list_track_);
++        plain(row.box);
++        lv_obj_set_size(row.box, kRowW, kRowH - 2);
++        lv_obj_set_pos(row.box, kRowX, list_row_y(i));
++
++        // App icon on a rounded-square glass tile.
++        row.tile = lv_obj_create(row.box);
++        plain(row.tile);
++        lv_obj_set_size(row.tile, kTileSize, kTileSize);
++        lv_obj_set_align(row.tile, LV_ALIGN_LEFT_MID);
++        lv_obj_set_x(row.tile, 12);
++        lv_obj_set_style_radius(row.tile, 6, 0);
++        lv_obj_set_style_bg_opa(row.tile, LV_OPA_COVER, 0);
++        lv_obj_set_style_bg_grad_dir(row.tile, LV_GRAD_DIR_VER, 0);
++        lv_obj_set_style_border_width(row.tile, 1, 0);
++        style_tile(row.tile, false);
++
++        row.icon = lv_image_create(row.tile);
++        lv_obj_set_size(row.icon, kIconSize, kIconSize);
++        lv_obj_center(row.icon);
++        lv_image_set_inner_align(row.icon, LV_IMAGE_ALIGN_CENTER);
++
++        row.name = lv_label_create(row.box);
++        lv_obj_set_align(row.name, LV_ALIGN_LEFT_MID);
++        lv_obj_set_x(row.name, 46);
++        lv_obj_set_width(row.name, kRowW - 46 - 28);
++        lv_label_set_long_mode(row.name, LV_LABEL_LONG_DOT);
++        if (font) lv_obj_set_style_text_font(row.name, font, 0);
++        lv_label_set_text(row.name, item ? item->Name.c_str() : "");
++        list_keys_.push_back(app_key(item));
++    }
++    lv_obj_set_height(list_track_, list_row_y(count) + kTopPad);
++    if (list_boundary_ >= 0) {
++        lv_obj_set_y(list_divider_, list_row_y(list_boundary_) - kDividerH);
++        lv_obj_clear_flag(list_divider_, LV_OBJ_FLAG_HIDDEN);
++    } else {
++        lv_obj_add_flag(list_divider_, LV_OBJ_FLAG_HIDDEN);
++    }
++    lv_obj_move_background(list_highlight_);
++    list_selected_ = -1;
++}
++
++void UILaunchPage::clear_list_icons()
++{
++    for (ListRow &row : list_rows_)
++        if (row.icon) lv_image_set_src(row.icon, nullptr);
++}
++
++void UILaunchPage::refresh_list()
++{
++    if (!launch_ || !list_container_) return;
++
++    const int count = static_cast<int>(launch_->app_count());
++    bool same = static_cast<int>(list_keys_.size()) == count;
++    for (int i = 0; same && i < count; ++i)
++        same = list_keys_[static_cast<size_t>(i)] == app_key(launch_->app_at_index(i));
++    if (!same) rebuild_list_rows();
++
++    // Icons are re-bound on every refresh: the icon pool may have been rebuilt.
++    for (int i = 0; i < count; ++i) {
++        const app *item = launch_->app_at_index(i);
++        const lv_image_dsc_t *icon =
++            item && !item->Icon.empty() ? home_icon_pool_.find(item->Icon, kIconSize) : nullptr;
++        lv_image_set_src(list_rows_[static_cast<size_t>(i)].icon, icon);
++    }
++    update_list_selection(false);
++}
++
++void UILaunchPage::update_list_selection(bool animate_move)
++{
++    if (!launch_ || !list_container_ || list_rows_.empty()) {
++        if (list_highlight_) lv_obj_add_flag(list_highlight_, LV_OBJ_FLAG_HIDDEN);
++        return;
++    }
++    lv_obj_clear_flag(list_highlight_, LV_OBJ_FLAG_HIDDEN);
++    const int count = static_cast<int>(list_rows_.size());
++    const int selected = std::clamp(static_cast<int>(launch_->current_app_index()), 0, count - 1);
++
++    for (int i = 0; i < count; ++i) {
++        if (list_selected_ >= 0 && i != selected && i != list_selected_) continue;
++        const bool on = i == selected;
++        ListRow &row = list_rows_[static_cast<size_t>(i)];
++        lv_obj_set_style_text_color(row.name, lv_color_hex(on ? kText : kDim), 0);
++        lv_obj_set_style_image_opa(row.icon, on ? LV_OPA_COVER : LV_OPA_70, 0);
++        if (row.tile) style_tile(row.tile, on);
++    }
++
++    // Highlight: glide to the row.
++    const int32_t row_y = list_row_y(selected);
++    if (animate_move) {
++        animate(list_highlight_, exec_y, style_y(list_highlight_), row_y,
++                glide_ms(list_highlight_, kMoveMs), lv_anim_path_ease_out);
++    } else {
++        lv_anim_delete(list_highlight_, exec_y);
++        lv_obj_set_y(list_highlight_, row_y);
++    }
++
++    // Track: scroll only when the selection comes within a row of the edge, so most
++    // moves just glide the pill (a small redraw) instead of repainting the whole list.
++    const int32_t content_h = lv_obj_get_style_height(list_track_, LV_PART_MAIN);
++    const int32_t max_scroll = std::max<int32_t>(0, content_h - kViewH);
++    int32_t scroll = list_scroll_;
++    if (row_y - kRowH < scroll)
++        scroll = row_y - kRowH;
++    else if (row_y + 2 * kRowH > scroll + kViewH)
++        scroll = row_y + 2 * kRowH - kViewH;
++    scroll = std::clamp<int32_t>(scroll, 0, max_scroll);
++    const bool scrolls = scroll != list_scroll_;
++    list_scroll_ = scroll;
++    if (animate_move) {
++        if (scrolls)
++            animate(list_track_, exec_y, style_y(list_track_), -scroll, glide_ms(list_track_, kScrollMs));
++    } else {
++        lv_anim_delete(list_track_, exec_y);
++        lv_obj_set_y(list_track_, -scroll);
++    }
++
++    // Scrollbar follows the track.
++    if (max_scroll > 0) {
++        const int32_t track = kViewH - 8;
++        const int32_t h = std::max<int32_t>(14, track * kViewH / content_h);
++        const int32_t y = 4 + (track - h) * scroll / max_scroll;
++        lv_obj_clear_flag(list_scrollbar_, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_set_height(list_scrollbar_, h);
++        if (animate_move && scrolls)
++            animate(list_scrollbar_, exec_y, style_y(list_scrollbar_), y, glide_ms(list_scrollbar_, kScrollMs));
++        else if (!animate_move)
++            lv_obj_set_y(list_scrollbar_, y);
++    } else {
++        lv_obj_add_flag(list_scrollbar_, LV_OBJ_FLAG_HIDDEN);
++    }
++    list_selected_ = selected;
++}
++
++void UILaunchPage::list_move(int delta)
++{
++    if (!launch_ || launch_->app_count() == 0) return;
++    const int count = static_cast<int>(launch_->app_count());
++    const int selected = static_cast<int>(launch_->current_app_index());
++    int target = selected + delta;
++    if (delta == 1 || delta == -1)
++        target = (target + count) % count;   // wrap on single steps
++    else
++        target = std::clamp(target, 0, count - 1);   // pages stop at the ends
++    if (target == selected) return;
++    while (static_cast<int>(launch_->current_app_index()) < target) launch_->select_next_app();
++    while (static_cast<int>(launch_->current_app_index()) > target) launch_->select_previous_app();
++    if (list_rows_.size() != static_cast<size_t>(count)) {
++        refresh_list();
++        return;
++    }
++    update_list_selection(true);
++}
++
++void UILaunchPage::list_intro()
++{
++    if (!list_container_ || list_rows_.empty()) return;
++    const int32_t scroll = -style_y(list_track_);
++    uint32_t delay = 0;
++    for (size_t i = 0; i < list_rows_.size(); ++i) {
++        lv_obj_t *box = list_rows_[i].box;
++        const int32_t y = list_row_y(static_cast<int>(i));
++        lv_anim_delete(box, exec_slide);
++        if (y + kRowH <= scroll || y >= scroll + kViewH) {
++            exec_slide(box, 256);
++            continue;
++        }
++        animate(box, exec_slide, 0, 256, kIntroMs, lv_anim_path_ease_out, delay);
++        delay += kIntroStaggerMs;
++    }
++    // The highlight blooms into place as the rows arrive.
++    animate(list_highlight_, exec_opa, 0, 255, 240, lv_anim_path_ease_out, 80);
++    animate(list_highlight_, exec_grow, -(kRowH / 2 - 3), 0, 300, lv_anim_path_overshoot, 80);
++}
+diff --git a/projects/APPLaunch/main/ui/ui_launch_page_startup.cpp b/projects/APPLaunch/main/ui/ui_launch_page_startup.cpp
+index 4690a7f..fc8d171 100644
+--- a/projects/APPLaunch/main/ui/ui_launch_page_startup.cpp
++++ b/projects/APPLaunch/main/ui/ui_launch_page_startup.cpp
+@@ -36,6 +36,7 @@ void UILaunchPage::show_home_screen()
+     use_bold_home_title_font();
+     lv_disp_load_scr(screen());
+     bind_home_input_group();
++    list_intro();
+ }
+ 
+ void UILaunchPage::load_home_screen()
+diff --git a/projects/APPLaunch/main/ui/ui_loading.cpp b/projects/APPLaunch/main/ui/ui_loading.cpp
+index db68e4c..9aa63ac 100644
+--- a/projects/APPLaunch/main/ui/ui_loading.cpp
++++ b/projects/APPLaunch/main/ui/ui_loading.cpp
+@@ -33,7 +33,7 @@
+ #include "lvgl/lvgl.h"
+ #include "model/global_overlay_model.hpp"
+ 
+-#define LOADING_BG_COLOR    0x1F3A5F
++#define LOADING_BG_COLOR    0x0C1424
+ #define LOADING_BG_OPA      LV_OPA_80
+ #define LOADING_TEXT_COLOR  0xFFFFFF
+ #define LOADING_WIDTH       200
+@@ -102,8 +102,13 @@ static void ensure_loading_created(void) noexcept
+ 
+     lv_obj_set_style_bg_color(s_loading_obj, lv_color_hex(LOADING_BG_COLOR), 0);
+     lv_obj_set_style_bg_opa(s_loading_obj, LOADING_BG_OPA, 0);
+-    lv_obj_set_style_radius(s_loading_obj, 8, 0);
+-    lv_obj_set_style_border_width(s_loading_obj, 0, 0);
++    lv_obj_set_style_radius(s_loading_obj, 6, 0);
++    /* WAVE OS: glass panel with a thin cyan edge. */
++    lv_obj_set_style_bg_grad_color(s_loading_obj, lv_color_hex(0x1A1238), 0);
++    lv_obj_set_style_bg_grad_dir(s_loading_obj, LV_GRAD_DIR_HOR, 0);
++    lv_obj_set_style_border_width(s_loading_obj, 1, 0);
++    lv_obj_set_style_border_color(s_loading_obj, lv_color_hex(0x40E8FF), 0);
++    lv_obj_set_style_border_opa(s_loading_obj, LV_OPA_50, 0);
+     lv_obj_set_style_pad_all(s_loading_obj, 6, 0);
+     lv_obj_set_style_shadow_width(s_loading_obj, 0, 0);
+ 
+@@ -133,10 +138,11 @@ static void ensure_loading_created(void) noexcept
+     lv_obj_set_style_arc_width(s_loading_spinner, 3, LV_PART_MAIN);
+     lv_obj_set_style_arc_width(s_loading_spinner, 3, LV_PART_INDICATOR);
+     lv_obj_set_style_arc_color(s_loading_spinner,
+-                               lv_color_hex(0x3B6FA0), LV_PART_MAIN);
++                               lv_color_hex(0x2A2350), LV_PART_MAIN);
+     lv_obj_set_style_arc_color(s_loading_spinner,
+-                               lv_color_hex(LOADING_TEXT_COLOR),
++                               lv_color_hex(0x40E8FF),
+                                LV_PART_INDICATOR);
++    lv_obj_set_style_arc_rounded(s_loading_spinner, true, LV_PART_INDICATOR);
+ 
+     s_loading_label = lv_label_create(s_loading_obj);
+     if (s_loading_label == NULL) {
+diff --git a/projects/APPLaunch/main/ui/ui_screensaver.cpp b/projects/APPLaunch/main/ui/ui_screensaver.cpp
+index 4676f49..f1e120e 100644
+--- a/projects/APPLaunch/main/ui/ui_screensaver.cpp
++++ b/projects/APPLaunch/main/ui/ui_screensaver.cpp
+@@ -22,6 +22,9 @@
+ #include "ui_app_page.hpp"
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
+ #include <future>
+ #include <string>
+ #include <utility>
+@@ -113,13 +116,11 @@ ScreensaverPanel full_screen_panel()
+     return panel;
+ }
+ 
+-/* The cached wallpaper fills the application area below the page's top bar. */
++/* WAVE OS: the lock screen is a full-screen page of its own (wallpaper, clock, date,
++ * unlock keys), so it covers the status bar too. */
+ ScreensaverPanel wake_panel()
+ {
+     ScreensaverPanel panel = full_screen_panel();
+-    const int top = std::min<int>(AppPageRoot::kTopBarHeightPx, panel.height);
+-    panel.y = top;
+-    panel.height -= top;
+     panel.black = false;
+     return panel;
+ }
+@@ -129,9 +130,209 @@ ScreensaverPanel wake_panel()
+  * has not been through a layout pass reports stale (zero) dimensions. */
+ ScreensaverPanel s_panel;
+ 
++/* ---- WAVE lock screen content ------------------------------------------ */
++constexpr uint32_t kCyan = 0x40E8FF;
++constexpr uint32_t kText = 0xF2F5FF;
++constexpr uint32_t kDim = 0x9AA3BD;
++constexpr uint32_t kFaint = 0x5C6680;
++
++lv_obj_t *s_lock_ui = nullptr;        // everything drawn over the wallpaper
++lv_obj_t *s_lock_clock = nullptr;
++lv_obj_t *s_lock_date = nullptr;
++lv_obj_t *s_lock_shackle = nullptr;
++lv_obj_t *s_lock_body = nullptr;
++lv_obj_t *s_key_tab = nullptr;
++lv_obj_t *s_key_enter = nullptr;
++bool s_lock_armed_shown = false;
++
++void forget_lock_ui()
++{
++    s_lock_ui = s_lock_clock = s_lock_date = nullptr;
++    s_lock_shackle = s_lock_body = s_key_tab = s_key_enter = nullptr;
++}
++
++lv_obj_t *plain_obj(lv_obj_t *parent)
++{
++    lv_obj_t *obj = lv_obj_create(parent);
++    lv_obj_remove_style_all(obj);
++    lv_obj_clear_flag(obj, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    return obj;
++}
++
++lv_obj_t *make_key(lv_obj_t *parent, const char *text)
++{
++    lv_obj_t *key = plain_obj(parent);
++    lv_obj_set_size(key, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++    lv_obj_set_style_pad_hor(key, 7, 0);
++    lv_obj_set_style_pad_ver(key, 2, 0);
++    lv_obj_set_style_radius(key, 5, 0);
++    lv_obj_set_style_border_width(key, 1, 0);
++    lv_obj_set_style_bg_color(key, lv_color_hex(0x0A1824), 0);
++    lv_obj_t *label = lv_label_create(key);
++    lv_obj_set_style_text_font(label, &lv_font_montserrat_12, 0);
++    lv_label_set_text(label, text);
++    return key;
++}
++
++lv_obj_t *make_hint_text(lv_obj_t *parent, const char *text)
++{
++    lv_obj_t *label = lv_label_create(parent);
++    lv_obj_set_style_text_font(label, &lv_font_montserrat_12, 0);
++    lv_obj_set_style_text_color(label, lv_color_hex(kDim), 0);
++    lv_label_set_text(label, text);
++    return label;
++}
++
++void key_pulse_exec(void *obj, int32_t v)
++{
++    lv_obj_set_style_border_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
++}
++
++/* done: dim with a tick; active: cyan, pulsing; waiting: quiet outline. */
++void style_key(lv_obj_t *key, const char *text, int mode)
++{
++    if (!key) return;
++    lv_obj_t *label = lv_obj_get_child(key, 0);
++    lv_anim_delete(key, key_pulse_exec);
++    const uint32_t border = mode == 1 ? kCyan : (mode == 0 ? 0x2E3650 : 0x434A66);
++    const uint32_t color = mode == 1 ? kCyan : (mode == 0 ? kFaint : 0xA8B0C8);
++    lv_obj_set_style_border_color(key, lv_color_hex(border), 0);
++    lv_obj_set_style_border_opa(key, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_opa(key, mode == 1 ? LV_OPA_COVER : LV_OPA_50, 0);
++    if (label) {
++        lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
++        lv_label_set_text(label, text);
++    }
++    if (mode == 1) {
++        lv_anim_t a;
++        lv_anim_init(&a);
++        lv_anim_set_var(&a, key);
++        lv_anim_set_values(&a, LV_OPA_COVER, 90);
++        lv_anim_set_duration(&a, 650);
++        lv_anim_set_reverse_duration(&a, 650);
++        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
++        lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
++        lv_anim_set_exec_cb(&a, key_pulse_exec);
++        lv_anim_start(&a);
++    }
++}
++
++void create_lock_ui()
++{
++    if (s_lock_ui || !s_overlay) return;
++    s_lock_ui = plain_obj(s_overlay);
++    lv_obj_set_size(s_lock_ui, LV_PCT(100), LV_PCT(100));
++
++    // padlock: shackle (open-bottom ring) over a solid body
++    s_lock_shackle = plain_obj(s_lock_ui);
++    lv_obj_set_size(s_lock_shackle, 10, 11);
++    lv_obj_align(s_lock_shackle, LV_ALIGN_TOP_MID, 0, 5);
++    lv_obj_set_style_radius(s_lock_shackle, 5, 0);
++    lv_obj_set_style_border_width(s_lock_shackle, 2, 0);
++    lv_obj_set_style_border_side(s_lock_shackle, static_cast<lv_border_side_t>(
++        LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_LEFT | LV_BORDER_SIDE_RIGHT), 0);
++    s_lock_body = plain_obj(s_lock_ui);
++    lv_obj_set_size(s_lock_body, 14, 10);
++    lv_obj_align(s_lock_body, LV_ALIGN_TOP_MID, 0, 13);
++    lv_obj_set_style_radius(s_lock_body, 2, 0);
++    lv_obj_set_style_bg_opa(s_lock_body, LV_OPA_COVER, 0);
++
++    s_lock_clock = lv_label_create(s_lock_ui);
++    lv_obj_set_style_text_font(s_lock_clock, &lv_font_montserrat_44, 0);
++    lv_obj_set_style_text_color(s_lock_clock, lv_color_hex(kText), 0);
++    lv_obj_align(s_lock_clock, LV_ALIGN_TOP_MID, 0, 28);
++    lv_label_set_text(s_lock_clock, "--:--");
++
++    s_lock_date = lv_label_create(s_lock_ui);
++    lv_obj_set_style_text_font(s_lock_date, &lv_font_montserrat_14, 0);
++    lv_obj_set_style_text_color(s_lock_date, lv_color_hex(kDim), 0);
++    lv_obj_align(s_lock_date, LV_ALIGN_TOP_MID, 0, 80);
++    lv_label_set_text(s_lock_date, "");
++
++    lv_obj_t *row = plain_obj(s_lock_ui);
++    lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++    lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -12);
++    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
++    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++    lv_obj_set_style_pad_column(row, 7, 0);
++    s_key_tab = make_key(row, "TAB");
++    make_hint_text(row, LV_SYMBOL_RIGHT);
++    s_key_enter = make_key(row, "ENTER");
++    make_hint_text(row, "to unlock");
++    lv_obj_add_flag(s_lock_ui, LV_OBJ_FLAG_HIDDEN);
++}
++
++void refresh_lock_clock()
++{
++    if (!s_lock_clock || !s_lock_date) return;
++    char clock[16] = "";
++    cp0_time_str(clock, sizeof(clock));
++    if (!clock[0]) std::snprintf(clock, sizeof(clock), "--:--");
++    if (std::strcmp(lv_label_get_text(s_lock_clock), clock) != 0)
++        lv_label_set_text(s_lock_clock, clock);
++    char date[48] = "";
++    const time_t now = time(nullptr);
++    struct tm local{};
++    if (localtime_r(&now, &local))
++        strftime(date, sizeof(date), "%A, %B %-d", &local);
++    if (std::strcmp(lv_label_get_text(s_lock_date), date) != 0)
++        lv_label_set_text(s_lock_date, date);
++}
++
++void lock_ui_fade_exec(void *obj, int32_t v)
++{
++    lv_obj_t *o = static_cast<lv_obj_t *>(obj);
++    lv_obj_set_style_opa(o, static_cast<lv_opa_t>(v), 0);
++    lv_obj_set_style_translate_y(o, (255 - v) * 10 / 255, 0);
++}
++
++/* Show the lock content for the current step; `fade_in` when waking from black. */
++void show_lock_ui(bool armed, bool fade_in)
++{
++    create_lock_ui();
++    if (!s_lock_ui) return;
++    refresh_lock_clock();
++    const uint32_t lock_color = armed ? kCyan : kDim;
++    lv_obj_set_style_border_color(s_lock_shackle, lv_color_hex(lock_color), 0);
++    lv_obj_set_style_bg_color(s_lock_body, lv_color_hex(lock_color), 0);
++    // the shackle lifts once TAB has been pressed: one step from open
++    lv_obj_align(s_lock_shackle, LV_ALIGN_TOP_MID, 0, armed ? 2 : 5);
++    if (armed != s_lock_armed_shown || fade_in) {
++        style_key(s_key_tab, armed ? "TAB " LV_SYMBOL_OK : "TAB", armed ? 0 : 1);
++        style_key(s_key_enter, "ENTER", armed ? 1 : 2);
++        s_lock_armed_shown = armed;
++    }
++    lv_obj_clear_flag(s_lock_ui, LV_OBJ_FLAG_HIDDEN);
++    lv_anim_delete(s_lock_ui, lock_ui_fade_exec);
++    if (fade_in) {
++        lock_ui_fade_exec(s_lock_ui, 0);
++        lv_anim_t a;
++        lv_anim_init(&a);
++        lv_anim_set_var(&a, s_lock_ui);
++        lv_anim_set_values(&a, 0, 255);
++        lv_anim_set_duration(&a, 260);
++        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
++        lv_anim_set_exec_cb(&a, lock_ui_fade_exec);
++        lv_anim_start(&a);
++    } else {
++        lock_ui_fade_exec(s_lock_ui, 255);
++    }
++}
++
++void hide_lock_ui()
++{
++    if (!s_lock_ui) return;
++    lv_anim_delete(s_lock_ui, lock_ui_fade_exec);
++    lv_anim_delete(s_key_tab, key_pulse_exec);
++    lv_anim_delete(s_key_enter, key_pulse_exec);
++    lv_obj_add_flag(s_lock_ui, LV_OBJ_FLAG_HIDDEN);
++    s_lock_armed_shown = false;
++}
++
+ void apply_panel(const ScreensaverPanel &panel)
+ {
+     if (!s_overlay) return;
++    if (panel.black) hide_lock_ui();
+     s_panel = panel;
+     lv_obj_set_pos(s_overlay, panel.x, panel.y);
+     lv_obj_set_size(s_overlay, panel.width, panel.height);
+@@ -148,7 +349,7 @@ void hide_hint()
+     if (s_hint) lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
+-void show_hint(const char *text)
++[[maybe_unused]] void show_hint(const char *text)
+ {
+     if (!s_hint || !text) return;
+     lv_label_set_text(s_hint, text);
+@@ -328,6 +529,7 @@ void overlay_delete_cb(lv_event_t *event) noexcept
+                 lv_event_get_target(event), lv_event_get_current_target(event), s_overlay))
+             return;
+         s_overlay = nullptr;
++        forget_lock_ui();
+         if (s_hint) lv_obj_delete(s_hint);
+         s_hint = nullptr;
+         s_exiting = false;
+@@ -336,6 +538,7 @@ void overlay_delete_cb(lv_event_t *event) noexcept
+         update_timer_period();
+     } catch (...) {
+         s_overlay = nullptr;
++        forget_lock_ui();
+         if (s_hint) lv_obj_delete(s_hint);
+         s_hint = nullptr;
+         s_exiting = false;
+@@ -410,7 +613,7 @@ void create_objects()
+             lv_obj_set_style_bg_opa(s_hint, LV_OPA_COVER, 0);
+             lv_obj_set_style_pad_left(s_hint, 5, 0);
+             lv_obj_set_style_pad_top(s_hint, 2, 0);
+-            lv_obj_set_style_text_color(s_hint, lv_color_hex(0xCCAA00), 0);
++            lv_obj_set_style_text_color(s_hint, lv_color_hex(0x40E8FF), 0);
+             lv_obj_set_style_text_font(s_hint, &lv_font_montserrat_14, 0);
+             lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+         }
+@@ -495,13 +698,13 @@ void enter_lockscreen()
+ /* (2)/(3): restore the backlight and replace the top-bar title with the hint. */
+ void show_lockscreen_panel()
+ {
++    const bool from_black = s_panel.black || !s_lock_ui || lv_obj_has_flag(s_lock_ui, LV_OBJ_FLAG_HIDDEN);
+     apply_panel(wake_panel());
+     lv_obj_move_foreground(s_overlay);
+     lv_obj_clear_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
+     release_screen_off_backlight();
+-    show_hint(s_lock.state() == LockscreenState::Armed
+-                  ? "Press ENTER to unlock"
+-                  : "Press TAB to unlock");
++    hide_hint();
++    show_lock_ui(s_lock.state() == LockscreenState::Armed, from_black);
+ }
+ 
+ /* Back to (1) after the visible state timed out. */
+@@ -525,6 +728,8 @@ void timer_cb(lv_timer_t *timer) noexcept
+         /* The visible lock states fall back to the black screen when idle. */
+         if (s_lock.poll(now).sleep)
+             sleep_lockscreen();
++        else if (!s_panel.black)
++            refresh_lock_clock();
+         return;
+     }
+ 

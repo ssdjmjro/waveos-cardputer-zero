@@ -1,0 +1,12 @@
+diff --git a/tools/scons/SConstruct_tool.py b/tools/scons/SConstruct_tool.py
+index 03cf9bc..58462c7 100644
+--- a/tools/scons/SConstruct_tool.py
++++ b/tools/scons/SConstruct_tool.py
+@@ -1,6 +1,7 @@
+ # SPDX-FileCopyrightText: 2024 M5Stack Technology CO LTD
+ #
+ # SPDX-License-Identifier: MIT
++from pathlib import Path
+ def ADir(path):
+     return Dir(os.path.join(env['component_dir'], path))
+ def AFile(file):

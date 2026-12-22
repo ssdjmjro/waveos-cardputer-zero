@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+"""Start a WAVE app: wave-app <name> (terminal, ssh, ir, claude, gemini)."""
+import importlib, os, sys
+sys.path.insert(0, os.environ.get("WAVE_LIB", "/usr/lib/waveos"))
+name = (sys.argv[1] if len(sys.argv) > 1 else "terminal").replace("-", "_")
+sys.argv = [sys.argv[0]] + sys.argv[2:]
+importlib.import_module("waveapps." + name).main()

@@ -1,0 +1,116 @@
+# WAVE OS for CardputerZero
+
+A remix of M5Stack's official CardputerZero OS: same Debian trixie base, same launcher
+services, same App Store (Store apps install and run exactly as before), with a WAVE look,
+a vertical-list home screen and five prebuilt apps.
+
+**Home screen.** A vertical list replaces the carousel: Terminal, SSH Hosts, IR, Claude
+Code and Gemini first, then Settings and Store, then every other app (built-in and from
+the Store). Up/Down move, Left/Right jump a page, Enter opens. It is the stock launcher
+(APPLaunch 0.6.111) rebuilt with `launcher/waveos-launcher.patch`, so the lock screen,
+Settings, sudo prompts, battery and Store handling are unchanged. The patch also makes the
+whole launcher react the moment a key arrives (instead of on the next 33 ms poll) and
+animate at up to 60 fps instead of 30.
+
+## Install
+
+1. Download `waveos-zero-<date>.img.xz` (and its `.sha256`) from the releases, or build it
+   (below). It needs a microSD card of **16 GB or more**; everything on the card is erased.
+2. Flash it with Raspberry Pi Imager (*Choose OS → Use custom*), balenaEtcher, or on Linux:
+   `fw/flash.sh` lists the cards it may write, `fw/flash.sh /dev/sdX` writes the newest image
+   in `out/` (it refuses internal disks, asks you to type the device name, and reads the card
+   back to verify).
+3. Put the card in the CardputerZero and switch it on. The first boot is M5's own setup,
+   exactly as on the stock image: the keyboard guide, then *First Setup* (time zone, device
+   name, **your user name and password**, network, **SSH on/off**), then a restart into the
+   WAVE home screen. No accounts, keys or Wi-Fi networks are built into the image.
+
+Already running M5's image? `sudo apt install ./waveos-zero_<version>_arm64.deb` adds the WAVE
+apps, theme and home screen (Claude Code and Gemini are then installed from their apps).
+Removing the package restores the stock look and launcher.
+
+**Security.** M5's stock image starts two servers that give a root shell to anyone on the
+same network, without a password: `adbd` (Android Debug Bridge, TCP 5555, also over USB) and
+an `fio --server` benchmark daemon (TCP 8765). WAVE OS turns both off (the image ships with them
+disabled; installing the package turns them off once). If you want ADB over USB for development,
+`sudo systemctl enable --now adbd` turns it back on, network port included, so only do that on
+networks you trust. SSH stays exactly as you choose it in the first-boot setup.
+
+**M5 launcher updates.** If you update the launcher from Settings, M5's updater installs a
+newer APPLaunch. WAVE notices (a dpkg trigger) and hands the home screen back to the
+stock launcher of that version, so its files and binary always match; the WAVE apps stay.
+A WAVE OS release built for that version brings the list home screen back.
+
+| App | What it does |
+| --- | --- |
+| **Terminal** | Login shell with tabs, three text sizes (up to 64x14 characters), truecolor, 2000 lines of scrollback. **Fn+H** opens the WAVE menu: show any link on screen as a QR code, paste text typed on your phone, scroll back, text size, new tab. |
+| **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and this device's own SSH server on/off with its address as a QR code. Replaces the built-in SSH tile, which is hidden by default and can be turned back on in Settings. |
+| **IR** | **TV Off**: sweeps 700 power codes, most common first. **Universal remote**: TV, audio, projector, streaming, AC, fan and lights, where each button tries every known code; press Enter when it works to save that code. **Learn** any remote (protocol decoded, waveform shown). **Sniffer**: a live log of every IR signal nearby, which you can replay or save. **Library**: 9,000+ remotes from Flipper-IRDB. **Macros**: record button sequences with their timing. Remotes are Flipper Zero `.ir` files in `~/IR`. From SSH: `wave-ir list`, `wave-ir send "Living room TV" power`, `wave-ir macro "Movie night"`, `wave-ir tvoff`, `wave-ir learn`. |
+| **Claude Code** | Claude Code (native arm64 build) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
+| **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
+
+The theme replaces 73 launcher images: glowing gradient glyph icons, the WAVE wordmark, a
+neon lock screen and boot logo, and glass status pills. It's applied with `dpkg-divert`, so
+removing the package restores the stock look.
+
+## Layout
+
+```
+src/wavekit/   toolkit: framebuffer, raw evdev keyboard, theme, glyphs, widgets, terminal, IR, phone link
+src/waveapps/  terminal, ssh, ir, claude, gemini (aicli.py shared by the two AI apps)
+theme/         make_theme.py (art/ -> launcher images, wallpapers, icons)
+tools/         build_irdb.py, build_pkg.py (-> dist/waveos-zero_*.deb), devrun.sh (run an app in the emulator)
+launcher/      waveos-launcher.patch + waveos-sdk.patch on APPLaunch launcher-v0.6.111, build_in_emu.sh
+fw/            build_fw.sh (-> out/waveos-zero-<date>.img.xz), provision.sh, finalize.sh, qcow2_stream.py,
+               flash.sh (write an image to a microSD card)
+theme/stock-images/  the stock APPLaunch images the theme replaces (M5Stack, MIT)
+```
+
+## Build
+
+```
+# needs the CardputerZero emulator (github.com/ssdjmjro/cardputer-zero-emu) in ~/CardputerZero/emu
+# and the stock image cardputerzero-trixie-arm64-20261119.img in ~/CardputerZero/images
+python3 tools/build_irdb.py cache/irdb build/ir   # once (Flipper-IRDB tarball unpacked in cache/irdb)
+launcher/build_in_emu.sh                          # the list launcher (native build in the emulator,
+                                                  #  started with --mem 3072; ~45 min)
+python3 tools/build_pkg.py                        # the .deb (arm64; also installable on a stock device)
+fw/build_fw.sh                                    # the flashable image
+```
+
+`build_fw.sh` boots the untouched stock image in the emulator (`~/CardputerZero/emu`) with its
+first-boot services masked for those boots only. Boot 1 installs the dependencies, the WAVE
+package, Node.js and Gemini CLI. Boot 2 attaches the stock image read-only and puts every
+piece of per-device and first-boot state back exactly as stock has it: machine-id, SSH host
+keys, NetworkManager secret, VNC keys, cloud-init, the `pi` home folder. It also removes the
+emulator's files. The disk is then streamed into xz, so no 15 GB raw copy is written. The
+real device still runs the normal setup wizard on its first boot. `fw/work/finalize.log`
+lists what was restored, plus any remaining non-package change, for review.
+`--resume` re-runs only boot 2.
+
+Claude Code is not in the image: Anthropic's terms allow using it but not redistributing it.
+The Claude Code app installs it from Anthropic the first time you open it (one press, needs
+Wi-Fi). For your own cards, `fw/build_fw.sh --with-claude` preinstalls it and names the image
+`…-personal.img.xz`: do not publish that one.
+
+Flash `out/waveos-zero-<date>.img.xz` as described under *Install*.
+
+## Develop
+
+Preview any screen on the host as a PNG:
+`WAVE_LIB=src WAVE_PNG=out.png WAVE_KEYS="down enter wait:1" .venv/bin/python bin/wave-app ir`
+
+On the emulator: `tools/devrun.sh ir` (pushes src, stops the launcher, runs the app),
+`tools/devrun.sh --log`, `tools/devrun.sh --launcher`. `modprobe rc-loopback` in the guest
+gives a `/dev/lirc0` that loops sent IR back into the receiver.
+
+## Credits
+
+WAVE OS code: MIT (`LICENSE`). IR library: [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB)
+(CC0). Launcher, Store and the stock images in `theme/stock-images`: M5Stack (MIT); the
+launcher binary also contains third-party code under its own licenses (see `LICENSES/` in
+[CardputerZero/launcher](https://github.com/CardputerZero/launcher), including GPL-3.0 `tree.hh`),
+and its complete source is that repository's `launcher-v0.6.111` tag plus
+`launcher/waveos-launcher.patch` and `launcher/waveos-sdk.patch`. The image includes Gemini CLI
+(Google, Apache-2.0) and Node.js (MIT), downloaded from npm and nodejs.org during the build.
+Claude Code (Anthropic, proprietary) is downloaded from Anthropic by the Claude Code app.

@@ -1,0 +1,15 @@
+# build outputs (tools/build_pkg.py, fw/build_fw.sh) and caches
+/build/
+/dist/
+/out/
+/cache/
+/buildvm/
+/fw/work/
+/fw/*.log
+# upstream APPLaunch checkout: launcher/build_in_emu.sh clones it and applies the patches
+/launcher/src/
+# local reference material (stock images and screenshots)
+/ref/
+.venv/
+__pycache__/
+*.pyc

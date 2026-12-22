@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""WAVE's launcher defaults, applied once per user: hide the built-in SSH app (WAVE's
+"SSH Hosts" replaces it). Later changes made in Settings are kept.
+As root: every user with a home. As a user (APPLaunch ExecStartPre): just that user."""
+import json, os, pwd
+
+MARK = "waveos_defaults"
+
+
+def apply(pw):
+    d = os.path.join(pw.pw_dir, ".config", "cardputerzero")
+    p = os.path.join(d, "config.json")
+    try:
+        cfg = json.load(open(p)) if os.path.exists(p) else {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(cfg, dict) or cfg.get(MARK):
+        return
+    cfg.setdefault("app_SSH", 0)
+    cfg[MARK] = 1
+    os.makedirs(d, exist_ok=True)
+    with open(p + ".tmp", "w") as f:
+        json.dump(cfg, f, indent=1)
+    os.replace(p + ".tmp", p)
+    if os.getuid() == 0:
+        for path in (os.path.join(pw.pw_dir, ".config"), d, p):
+            os.chown(path, pw.pw_uid, pw.pw_gid)
+
+
+if os.getuid() == 0:
+    for pw in pwd.getpwall():
+        if 1000 <= pw.pw_uid < 60000 and os.path.isdir(pw.pw_dir):
+            apply(pw)
+else:
+    apply(pwd.getpwuid(os.getuid()))
