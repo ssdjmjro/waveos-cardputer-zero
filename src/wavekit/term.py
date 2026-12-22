@@ -170,8 +170,12 @@ class Session:
         self.exit_code = None
         self.bracketed = False
         e = dict(os.environ)
-        e.update({"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": e.get("LANG", "C.UTF-8"),
-                  "LC_ALL": e.get("LC_ALL", "C.UTF-8"), "COLUMNS": str(cols), "LINES": str(rows)})
+        e.update({"TERM": "xterm-256color", "COLORTERM": "truecolor", "COLUMNS": str(cols), "LINES": str(rows)})
+        loc = e.get("LC_ALL") or e.get("LC_CTYPE") or e.get("LANG") or ""
+        if "utf" not in loc.lower():          # the launcher's service may run without a UTF-8 locale;
+            e["LANG"] = "C.UTF-8"             # a chosen one (LANG=de_DE.UTF-8…) is kept as it is
+            e.pop("LC_ALL", None)
+            e.pop("LC_CTYPE", None)
         if env:
             e.update(env)
         pid, fd = pty.fork()

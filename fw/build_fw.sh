@@ -11,7 +11,8 @@
 #
 #   fw/build_fw.sh [--keep] [--resume] [--with-claude]
 #     --keep         keep the work overlay (fw/work/state/disk.qcow2) after writing the image
-#     --resume       skip boot 1 and finalize the overlay a previous run provisioned
+#     --resume       skip boot 1: install the newest waveos-zero package into the overlay a previous
+#                    --keep run left, then finalize it again (package fixes without re-provisioning)
 #     --with-claude  also preinstall Claude Code. For your own cards only: Anthropic's terms let you
 #                    use Claude Code but not redistribute it, so do not publish such an image.
 #                    Without it, the Claude Code app installs it from Anthropic on first use.
@@ -24,6 +25,7 @@ DEB=$(ls "$ROOT"/dist/waveos-zero_*_arm64.deb | sort -V | tail -1)
 OUT="$ROOT/out"
 WORK=${WORK:-$HERE/work}
 export CP0EMU_STATE="$WORK/state"
+[ -x "$EMU/qemu/qemu-img" ] && export QEMU_IMG="$EMU/qemu/qemu-img"   # for qcow2_stream.py
 CTL="$EMU/cp0ctl.py"
 KEEP=0; RESUME=0; WITH_CLAUDE=0
 for a in "$@"; do case $a in --keep) KEEP=1;; --resume) RESUME=1;; --with-claude) WITH_CLAUDE=1;;
@@ -90,6 +92,15 @@ fi
 log "boot 2: finalizing with the stock image attached read-only"
 : > "$CP0EMU_STATE/serial.log"
 boot --extra-disk "$STOCK"
+if [ $RESUME = 1 ]; then
+  [ -f "$DEB" ] || { echo "build the package first: tools/build_pkg.py"; exit 1; }
+  log "  installing $(basename "$DEB")"
+  "$CTL" push "$DEB" /root/waveos-zero.deb >/dev/null
+  out=$(timeout 900 "$CTL" sh --timeout 890 'WAVEOS_NO_RESTART=1 dpkg -i /root/waveos-zero.deb >/root/deb.log 2>&1; echo "rc=$?"; dpkg-query -W -f="\${Version}" waveos-zero' || true)
+  echo "$out" | grep -q '^rc=0' || { log "package install failed: $out"; "$CTL" sh 'tail -20 /root/deb.log' || true; exit 1; }
+  "$CTL" sh 'rm -f /root/deb.log' >/dev/null || true
+  log "  waveos-zero $(echo "$out" | tail -1) installed"
+fi
 "$CTL" push "$HERE/finalize.sh" /root/finalize.sh >/dev/null
 "$CTL" sh 'chmod +x /root/finalize.sh; systemd-run --quiet --unit=wave-finalize /root/finalize.sh; echo ok' >/dev/null || true
 wait_off

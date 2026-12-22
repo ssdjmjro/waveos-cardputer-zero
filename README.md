@@ -14,8 +14,9 @@ animate at up to 60 fps instead of 30.
 
 ## Install
 
-1. Download `waveos-zero-<date>.img.xz` (and its `.sha256`) from the releases, or build it
-   (below). It needs a microSD card of **16 GB or more**; everything on the card is erased.
+1. Get `waveos-zero-<date>.img.xz` (and its `.sha256`): from this repository's releases when one
+   is published, or build it yourself (below). It needs a microSD card of **16 GB or more**
+   (the same as M5's image); everything on the card is erased.
 2. Flash it with Raspberry Pi Imager (*Choose OS → Use custom*), balenaEtcher, or on Linux:
    `fw/flash.sh` lists the cards it may write, `fw/flash.sh /dev/sdX` writes the newest image
    in `out/` (it refuses internal disks, asks you to type the device name, and reads the card
@@ -46,11 +47,11 @@ A WAVE OS release built for that version brings the list home screen back.
 | **Terminal** | Login shell with tabs, three text sizes (up to 64x14 characters), truecolor, 2000 lines of scrollback. **Fn+H** opens the WAVE menu: show any link on screen as a QR code, paste text typed on your phone, scroll back, text size, new tab. |
 | **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and this device's own SSH server on/off with its address as a QR code. Replaces the built-in SSH tile, which is hidden by default and can be turned back on in Settings. |
 | **IR** | **TV Off**: sweeps 700 power codes, most common first. **Universal remote**: TV, audio, projector, streaming, AC, fan and lights, where each button tries every known code; press Enter when it works to save that code. **Learn** any remote (protocol decoded, waveform shown). **Sniffer**: a live log of every IR signal nearby, which you can replay or save. **Library**: 9,000+ remotes from Flipper-IRDB. **Macros**: record button sequences with their timing. Remotes are Flipper Zero `.ir` files in `~/IR`. From SSH: `wave-ir list`, `wave-ir send "Living room TV" power`, `wave-ir macro "Movie night"`, `wave-ir tvoff`, `wave-ir learn`. |
-| **Claude Code** | Claude Code (native arm64 build) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
+| **Claude Code** | Claude Code (native arm64 build, installed from Anthropic the first time you open the app) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
 | **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
 
 The theme replaces 73 launcher images: glowing gradient glyph icons, the WAVE wordmark, a
-neon lock screen and boot logo, and glass status pills. It's applied with `dpkg-divert`, so
+neon lock screen and boot logo, and a slim status bar. It's applied with `dpkg-divert`, so
 removing the package restores the stock look.
 
 ## Layout

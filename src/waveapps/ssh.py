@@ -1,5 +1,5 @@
 """WAVE SSH: saved hosts, quick connect, keys (with QR / phone copy), and this device's own SSH."""
-import getpass, json, os, re, socket, subprocess
+import getpass, json, os, re, socket, subprocess, threading
 
 from wavekit import theme as T, ui, sysinfo
 from wavekit.term import Session, TermScreen
@@ -256,6 +256,25 @@ class SshHome(ui.Menu):
         self.app.push(DeviceSsh())
 
 
+def sudo(args, password=None):
+    """Run a command as root. -> (ok, wants_password). The user the first-boot setup creates
+    needs their password for sudo (only the setup's own account had none)."""
+    if password is None:
+        cmd, data = ["sudo", "-n", *args], None
+    else:
+        cmd, data = ["sudo", "-S", "-p", "", *args], password + "\n"
+    try:
+        r = subprocess.run(cmd, input=data, capture_output=True, text=True, timeout=90,
+                           env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired):
+        return False, False
+    if r.returncode == 0:
+        return True, False
+    err = r.stderr.lower()
+    return False, any(m in err for m in ("password is required", "incorrect password",
+                                         "try again", "no password was provided"))
+
+
 class DeviceSsh(ui.Screen):
     title, icon = "This device", "ippanel"
     hints = (("S", "SSH on/off"), ("Q", "QR"), ("Esc", "Back"))
@@ -273,12 +292,30 @@ class DeviceSsh(ui.Screen):
             self.active = False
         self.invalidate()
 
+    def toggle(self, password=None):
+        act = "disable" if self.active else "enable"
+        self.app.toast("Turning SSH " + ("off…" if self.active else "on…"))
+
+        def work():
+            ok, wants = sudo(["systemctl", act, "--now", "ssh"], password)
+
+            def done():
+                if ok:
+                    self.app.toast("SSH " + ("on" if act == "enable" else "off"))
+                elif wants:
+                    self.app.push(ui.TextInput(
+                        "SSH " + ("on" if act == "enable" else "off"),
+                        "Wrong password, try again:" if password is not None else "Your password:",
+                        on_done=lambda pw: pw and self.toggle(pw), password=True, icon="key"))
+                else:
+                    self.app.toast("Needs sudo rights")
+                self.refresh()
+            self.app.call_soon(done)
+        threading.Thread(target=work, daemon=True).start()
+
     def on_key(self, k):
         if k.char in ("s", "S"):
-            act = "disable" if self.active else "enable"
-            r = subprocess.run(["sudo", "-n", "systemctl", act, "--now", "ssh"], capture_output=True, text=True)
-            self.app.toast("SSH " + ("off" if self.active else "on") if r.returncode == 0 else "Needs sudo rights")
-            self.refresh()
+            self.toggle()
         elif k.char in ("q", "Q") and self.ip:
             self.app.push(ui.QRScreen("Connect", f"ssh://{self.user}@{self.ip}", f"ssh {self.user}@{self.ip}"))
         elif k.is_("esc", "backspace"):

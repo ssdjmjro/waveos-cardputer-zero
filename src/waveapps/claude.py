@@ -56,11 +56,17 @@ def prepare(state):
     _save(d)
 
 
+# Anthropic's native installer. Downloaded first rather than piped into bash, which would end
+# with "Done" even when the download failed (no Wi-Fi), and checked for the binary it installs.
+_INSTALL = ('t=$(mktemp) || exit 1; '
+            'curl -fsSL https://claude.ai/install.sh -o "$t" && bash "$t" && test -x "$HOME/.local/bin/claude"; '
+            'rc=$?; rm -f "$t"; exit $rc')
+
 SPEC = CliSpec(
     key="claude", title="Claude Code", icon="claude", binary="claude",
     user_bins=("~/.local/bin/claude",),
-    install_cmd="curl -fsSL https://claude.ai/install.sh | bash",
-    update_cmd="curl -fsSL https://claude.ai/install.sh | bash",
+    install_cmd=_INSTALL,
+    update_cmd=_INSTALL,
     key_env="ANTHROPIC_API_KEY",
     key_help="Only needed for API billing. Signing in with your Claude account works without it.",
     env={"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},

@@ -95,6 +95,9 @@ if [ "$1" = configure ] && [ -e "$BIN" -o -e "$BIN.stock" ] && [ -x /usr/lib/wav
 fi
 if [ "$1" = configure ]; then
   /usr/lib/waveos/waveos-defaults || true
+  # earlier builds shipped group-writable folders, and dpkg leaves existing folders as they are
+  find /usr/lib/waveos /usr/share/waveos /usr/lib/systemd/user/APPLaunch.service.d -type d -perm /022 \
+    -exec chmod go-w {} + 2>/dev/null || true
 fi
 # WAVE apps run as the desktop user, who cannot write __pycache__ here: precompile once so
 # every app start skips recompiling (about 0.5 s per launch on the device)
@@ -233,6 +236,14 @@ def main():
     # re-check the home screen whenever another package (M5's launcher updater) changes APPLaunch
     with open(os.path.join(deb, "triggers"), "w") as f:
         f.write("interest-noawait /usr/share/APPLaunch/bin\n")
+    # system file modes whatever this computer's umask is: dpkg keeps a directory's mode once it
+    # exists, so a group-writable one would stay that way on the device
+    for top, dirs, files in os.walk(STAGE):
+        os.chmod(top, 0o755)
+        for name in files:
+            p = os.path.join(top, name)
+            if not os.path.islink(p):
+                os.chmod(p, 0o755 if os.stat(p).st_mode & 0o111 else 0o644)
     os.makedirs(OUTDIR, exist_ok=True)
     out = os.path.join(OUTDIR, f"waveos-zero_{VERSION}_arm64.deb")
     subprocess.check_call(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", STAGE, out],

@@ -5,10 +5,11 @@ must be uncompressed (true for images QEMU wrote)."""
 import json, os, subprocess, sys
 
 img = sys.argv[1]
-info = json.loads(subprocess.check_output(["qemu-img", "info", "--backing-chain", "--output=json", img]))
+QIMG = os.environ.get("QEMU_IMG") or "qemu-img"      # build_fw.sh passes the emulator's own
+info = json.loads(subprocess.check_output([QIMG, "info", "--backing-chain", "--output=json", img]))
 files = [i["filename"] for i in info]                  # depth 0 = top, 1 = its backing, ...
 fds = [os.open(f, os.O_RDONLY) for f in files]
-mp = json.loads(subprocess.check_output(["qemu-img", "map", "--output=json", img]))
+mp = json.loads(subprocess.check_output([QIMG, "map", "--output=json", img]))
 out = sys.stdout.buffer
 ZERO = bytes(4 << 20)
 pos = 0

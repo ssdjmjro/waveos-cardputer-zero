@@ -29,6 +29,10 @@ die() { printf '\033[1;31m[flash]\033[0m %s\n' "$*" >&2; exit 1; }
 candidates() {   # whole disks that are removable or on USB/SD
   lsblk -dnpo NAME,TYPE,RM,TRAN,SIZE,MODEL | awk '$2=="disk" && ($3=="1" || $4=="usb" || $4=="mmc" || $1 ~ /mmcblk/)'
 }
+mountpoints() {  # NAME MOUNTPOINT lines for the card and everything on it (util-linux < 2.37
+                 # has no MOUNTPOINTS column, and a silent empty answer would skip the checks)
+  lsblk -nlpo NAME,MOUNTPOINTS "$1" 2>/dev/null || lsblk -nlpo NAME,MOUNTPOINT "$1"
+}
 
 if [ -z "$DEV" ]; then
   say "removable cards and USB disks:"
@@ -62,14 +66,17 @@ while read -r mp; do
     /|/boot|/boot/*|/home|/home/*|/usr|/usr/*|/var|/var/*|/etc|/opt|/srv|/root|\[SWAP\])
       die "$DEV holds the system folder $mp of this computer: refusing" ;;
   esac
-done < <(lsblk -nlo MOUNTPOINTS "$DEV" | tr ' ' '\n' | sed '/^$/d')
+done < <(mountpoints "$DEV" | awk '
+  /^[[:space:]]/ { sub(/^[[:space:]]+/, ""); if ($0 != "") print; next }   # 2nd, 3rd… mountpoint
+  NF > 1 { $1 = ""; print substr($0, 2) }')
+mountpoints "$DEV" >/dev/null || die "cannot list what is mounted from $DEV"
 SIZE=$(lsblk -bdno SIZE "$DEV")
 [ "$SIZE" -ge "$RAW" ] || die "$DEV is $((SIZE / 1000000)) MB, the image needs $((RAW / 1000000)) MB: use a larger card"
 
 echo
 say "image : $(basename "$IMG") ($((RAW / 1000000)) MB when written)"
 say "card  : $DEV  $(lsblk -dno SIZE,TRAN,VENDOR,MODEL "$DEV" | tr -s ' ')"
-lsblk -no NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS "$DEV" | sed 's/^/          /'
+lsblk -no NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$DEV" | sed 's/^/          /'
 echo
 echo "  EVERYTHING on $DEV will be erased. Make sure this is your CardputerZero's card."
 if [ $ASK = 1 ]; then
@@ -78,10 +85,12 @@ if [ $ASK = 1 ]; then
 fi
 
 # ---- write
-for p in $(lsblk -nlpo NAME,MOUNTPOINTS "$DEV" | awk 'NF>1 {print $1}'); do
+sudo -v || die "writing the card needs sudo"
+for p in $(mountpoints "$DEV" | awk 'NF>1 {print $1}' | sort -u); do
   say "unmounting $p"
-  udisksctl unmount -b "$p" >/dev/null 2>&1 || sudo umount "$p"
+  udisksctl unmount -b "$p" >/dev/null 2>&1 || sudo umount "$p" || die "cannot unmount $p: close what uses it"
 done
+[ -z "$(mountpoints "$DEV" | awk 'NF>1')" ] || die "something on $DEV is still mounted: refusing to write"
 SUM=$(mktemp); trap 'rm -f "$SUM"' EXIT
 say "writing (several minutes: the card is written in full)"
 xz -dc "$IMG" | tee >(sha256sum | cut -d' ' -f1 > "$SUM") |
@@ -93,7 +102,8 @@ want=$(cat "$SUM")
 if [ $VERIFY = 1 ]; then
   say "reading the card back to verify"
   sudo blockdev --flushbufs "$DEV" 2>/dev/null || true
-  got=$(sudo head -c "$RAW" "$DEV" | sha256sum | cut -d' ' -f1)
+  # direct reads: compare what is on the card, not what the computer still has cached
+  got=$(sudo dd if="$DEV" bs=4M iflag=direct,count_bytes count="$RAW" status=none | sha256sum | cut -d' ' -f1)
   [ "$got" = "$want" ] || die "VERIFY FAILED: the card does not hold the image (try another card or reader)"
   say "verified: the card matches the image ($want)"
 fi
