@@ -52,16 +52,20 @@ for p in $RESTORE; do
 done
 rm -f /etc/ssh/ssh_host_*
 
-# Restoring stock enablement turned these back on: both give a root shell to anyone on the same
-# network without a password (adbd on TCP 5555, "fio --server" on TCP 8765). Off in WAVE OS.
-echo "== network root shells turned off"
-for u in adbd.service fio.service; do
-  if systemctl is-enabled --quiet "$u" 2>/dev/null; then
-    systemctl disable "$u" >/dev/null 2>&1 && echo "  disabled $u"
-  fi
+# The stock image enables these on its first boot (systemd presets): adbd (TCP 5555) and
+# "fio --server" (TCP 8765) give a root shell to anyone on the same network without a password,
+# and cardputer-adb-hotplug restarts adbd whenever USB reconnects. WAVE's preset file keeps them
+# off on the device's first boot: check that it does, and that nothing enables them now.
+echo "== network root shells stay off"
+systemctl daemon-reload            # unit files and presets changed since boot: drop cached state
+for u in cardputer-adb-hotplug.service adbd.service fio.service; do
+  systemctl cat "$u" >/dev/null 2>&1 || { echo "  $u: not installed"; continue; }
+  systemctl disable "$u" >/dev/null 2>&1 || true
+  p=$(systemctl show -P UnitFilePreset "$u" 2>/dev/null)
+  [ "$p" = disabled ] || fail "$u: first-boot preset is '$p', not disabled"
   systemctl is-enabled --quiet "$u" 2>/dev/null && fail "$u is still enabled"
+  echo "  $u: off, first-boot preset disabled"
 done
-[ -e /var/lib/waveos/network-services-off ] || fail "waveos-zero did not record turning them off"
 
 echo "== emulator pieces"
 for stamp in /usr/lib/modules/*/.cp0emu; do       # the emulator's own kernel modules

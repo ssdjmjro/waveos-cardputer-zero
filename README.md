@@ -1,5 +1,7 @@
 # WAVE OS for CardputerZero
 
+*Unofficial: a community firmware, not made or endorsed by M5Stack.*
+
 A remix of M5Stack's official CardputerZero OS: same Debian trixie base, same launcher
 services, same App Store (Store apps install and run exactly as before), with a WAVE look,
 a vertical-list home screen and five prebuilt apps.
@@ -31,11 +33,13 @@ apps, theme and home screen (Claude Code and Gemini are then installed from thei
 Removing the package restores the stock look and launcher.
 
 **Security.** M5's stock image starts two servers that give a root shell to anyone on the
-same network, without a password: `adbd` (Android Debug Bridge, TCP 5555, also over USB) and
-an `fio --server` benchmark daemon (TCP 8765). WAVE OS turns both off (the image ships with them
-disabled; installing the package turns them off once). If you want ADB over USB for development,
-`sudo systemctl enable --now adbd` turns it back on, network port included, so only do that on
-networks you trust. SSH stays exactly as you choose it in the first-boot setup.
+same network, without a password: `adbd` (Android Debug Bridge, TCP 5555, also over USB; a
+helper restarts it whenever USB reconnects) and an `fio --server` benchmark daemon (TCP 8765).
+WAVE OS keeps them off: a systemd preset stops the device's first boot from enabling them, and
+installing the package on a running device turns them off once. For ADB over USB during
+development, `sudo systemctl enable --now adbd cardputer-adb-hotplug` turns it back on, network
+port included, so only do that on networks you trust. SSH stays exactly as you choose it in the
+first-boot setup.
 
 **M5 launcher updates.** If you update the launcher from Settings, M5's updater installs a
 newer APPLaunch. WAVE notices (a dpkg trigger) and hands the home screen back to the

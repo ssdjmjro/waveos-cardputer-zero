@@ -109,9 +109,10 @@ if [ -d /etc/udev/rules.d ]; then udevadm control --reload 2>/dev/null || true; 
 # The stock image starts two servers that hand a root shell to anyone on the same network, no
 # password asked: adbd (ADB, TCP 5555) and "fio --server" (TCP 8765). Turn them off, once: if the
 # owner turns ADB back on later ("sudo systemctl enable --now adbd"), that choice is kept.
-HARDENED=/var/lib/waveos/network-services-off
+HARDENED=/var/lib/waveos/network-services-off-2
 if [ "$1" = configure ] && [ ! -e "$HARDENED" ]; then
-  for u in adbd.service fio.service; do
+  # the hotplug helper first: it restarts adbd (which starts it) whenever USB reconnects
+  for u in cardputer-adb-hotplug.service adbd.service fio.service; do
     systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl is-active --quiet "$u" 2>/dev/null || continue
     now=--now
     # installing over "adb shell": stopping adbd now would kill this very install
@@ -121,6 +122,7 @@ if [ "$1" = configure ] && [ ! -e "$HARDENED" ]; then
     echo "waveos-zero: turned off $u$when (it gave a root shell to anyone on the same network)"
   done
   mkdir -p /var/lib/waveos
+  rm -f /var/lib/waveos/network-services-off
   : > "$HARDENED"
 fi
 if [ "$1" = configure ]; then
@@ -145,6 +147,17 @@ exit 0
 """
 
 UDEV = 'SUBSYSTEM=="lirc", GROUP="video", MODE="0660"\n'
+
+# The device's first boot applies systemd presets ("enable" unless a preset says otherwise), and
+# that is when the stock image turns these on. They hand a root shell to anyone on the same
+# network: adbd (ADB over TCP 5555, no authentication), "fio --server" (TCP 8765, runs commands
+# as root), and M5's helper that restarts adbd whenever USB reconnects (restart starts it even
+# when disabled). The owner can still turn ADB on: systemctl enable --now adbd cardputer-adb-hotplug
+PRESET = """# WAVE OS: off unless the owner turns them on (see the waveos-zero package)
+disable cardputer-adb-hotplug.service
+disable adbd.service
+disable fio.service
+"""
 
 DESKTOP = """[Desktop Entry]
 Type=Application
@@ -223,6 +236,9 @@ def main():
     os.makedirs(os.path.join(STAGE, "etc/udev/rules.d"))
     with open(os.path.join(STAGE, "etc/udev/rules.d/70-waveos-lirc.rules"), "w") as f:
         f.write(UDEV)
+    os.makedirs(os.path.join(STAGE, "usr/lib/systemd/system-preset"))
+    with open(os.path.join(STAGE, "usr/lib/systemd/system-preset/10-waveos.preset"), "w") as f:
+        f.write(PRESET)
 
     deb = os.path.join(STAGE, "DEBIAN")
     os.makedirs(deb)
