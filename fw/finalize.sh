@@ -102,6 +102,33 @@ for l in multi-user.target.wants/ssh.service sshd.service sockets.target.wants/s
 done
 set_unit enable waveos-password-guard.service
 set_unit enable waveos-password-guard.path
+
+# The device's first boot runs systemd's preset-all: it enables every unit whose preset says so,
+# and through their Also= lines more (saned@.service would bring saned.socket back). The checks
+# above see each unit's own preset only, so run that preset-all here on a scratch copy of /etc
+# (an overlay, thrown away after) and check what it leaves.
+echo "== the device's first boot, simulated: systemd preset-all on a scratch copy of /etc"
+SIM=/run/waveos-presetsim
+mkdir -p $SIM/upper $SIM/work
+mount -t overlay overlay -o lowerdir=/etc,upperdir=$SIM/upper,workdir=$SIM/work $IMGROOT/etc \
+  || fail "cannot mount a scratch /etc"
+SYSTEMCTL_SKIP_SYSV=1 systemctl --root=$IMGROOT preset-all --preset-mode=enable-only >/dev/null 2>&1 \
+  || { umount $IMGROOT/etc; fail "the simulated preset-all failed"; }
+bad=
+for u in cardputer-adb-hotplug.service adbd.service fio.service wayvnc.service wayvnc-control.service \
+         vncserver-virtuald.service vncserver-x11-serviced.service saned.socket rpcbind.service \
+         rpcbind.socket systemd-networkd.service systemd-networkd.socket \
+         systemd-networkd-wait-online.service ssh.service ssh.socket; do
+  s=$(unit_state "$u")
+  case "$s" in disabled|"") ;; *) bad="$bad $u=$s" ;; esac
+done
+for u in waveos-password-guard.service waveos-password-guard.path; do
+  s=$(unit_state "$u"); [ "$s" = enabled ] || bad="$bad $u=$s"
+done
+n=$(find $SIM/upper -type l | wc -l)
+umount $IMGROOT/etc && rm -rf $SIM || fail "cannot remove the scratch /etc"
+[ -z "$bad" ] || fail "after the first boot's preset-all:$bad"
+echo "  it enables $n more unit links; every unit above stays as set"
 umount $IMGROOT && rmdir $IMGROOT
 # the SysV links follow (stock keeps them in step with ssh.service; systemd itself ignores them)
 _SKIP_SYSTEMD_NATIVE=1 update-rc.d ssh disable >/dev/null 2>&1 || fail "update-rc.d ssh disable failed"

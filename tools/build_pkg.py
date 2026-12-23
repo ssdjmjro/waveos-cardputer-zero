@@ -204,6 +204,8 @@ disable wayvnc-control.service
 disable vncserver-virtuald.service
 disable vncserver-x11-serviced.service
 disable saned.socket
+# (saned@.service's own Also= line would enable saned.socket again)
+disable saned@.service
 disable rpcbind.service
 disable rpcbind.socket
 # NetworkManager runs the network. networkd, also switched on by that first boot, manages no
