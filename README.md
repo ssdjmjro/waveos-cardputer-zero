@@ -97,7 +97,7 @@ theme/         make_theme.py (art/ -> launcher images, wallpapers, icons)
 tools/         build_irdb.py, build_pkg.py (-> dist/waveos-zero_*.deb), devrun.sh (run an app in the emulator)
 launcher/      waveos-launcher.patch + waveos-sdk.patch on APPLaunch launcher-v0.6.111, build_in_emu.sh
 fw/            build_fw.sh (-> out/waveos-zero-<date>.img.xz), provision.sh, finalize.sh, qcow2_stream.py,
-               flash.sh (write an image to a microSD card)
+               verify_image.py, flash.sh (write an image to a microSD card)
 theme/stock-images/  the stock APPLaunch images the theme replaces (M5Stack, MIT)
 ```
 
@@ -120,7 +120,8 @@ piece of per-device and first-boot state back exactly as stock has it: machine-i
 keys, NetworkManager secret, VNC keys, cloud-init, the `pi` home folder. It turns off ADB, the
 fio server and SSH (checking the presets the device's first boot will apply), turns on the
 password guard, and removes the emulator's files. The disk is then streamed into xz, so no
-15 GB raw copy is written. The real device still runs the normal setup wizard on its first
+15 GB raw copy is written, and `fw/verify_image.py` checks the image byte for byte against the
+build disk as QEMU reads it. The real device still runs the normal setup wizard on its first
 boot. `fw/work/finalize.log` lists what was restored, plus any remaining non-package change,
 for review. `--keep` keeps the build disk; `--resume` then installs the newest package into it
 and re-runs only boot 2.

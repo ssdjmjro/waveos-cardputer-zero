@@ -116,6 +116,9 @@ grep -q '^claude [0-9]' "$WORK/provision.log" 2>/dev/null && IMG="$OUT/waveos-ze
 log "writing $IMG (streamed, no raw copy on disk)"
 "$HERE/qcow2_stream.py" "$CP0EMU_STATE/disk.qcow2" | xz -T0 -6 > "$IMG.part"
 [ "${PIPESTATUS[0]}" = 0 ] || { log "stream failed"; rm -f "$IMG.part"; exit 1; }
+log "checking it against the build disk as QEMU reads that, 1 GiB at a time"
+"$HERE/verify_image.py" "$IMG.part" "$CP0EMU_STATE/disk.qcow2" "${QEMU_IMG:-qemu-img}" "$WORK" > "$WORK/verify.log" 2>&1 \
+  || { log "the image does not match the build disk: see $WORK/verify.log"; tail -3 "$WORK/verify.log"; rm -f "$IMG.part"; exit 1; }
 mv "$IMG.part" "$IMG"
 [ $KEEP = 1 ] || rm -f "$CP0EMU_STATE/disk.qcow2"
 ( cd "$OUT" && sha256sum "$(basename "$IMG")" > "$(basename "$IMG").sha256" )
