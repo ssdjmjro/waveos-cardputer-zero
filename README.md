@@ -17,8 +17,9 @@ animate at up to 60 fps instead of 30.
 
 ## Install
 
-1. Get `waveos-zero-<date>.img.xz` (and its `.sha256`): from this repository's releases when one
-   is published, or build it yourself (below). It needs a microSD card of **16 GB or more**: the
+1. Get `waveos-zero-<date>.img.xz` (and its `.sha256`) from this repository's
+   [Releases](https://github.com/ssdjmjro/waveos-cardputer-zero/releases), or build it yourself
+   (below). It needs a microSD card of **16 GB or more**: the
    image is 15.9 GB, the same as M5's, and a few cards sold as 16 GB are slightly smaller
    (`fw/flash.sh` refuses those). Everything on the card is erased; on a bigger card the setup
    grows the system to fill it, as stock does.
