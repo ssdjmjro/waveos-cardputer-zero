@@ -1,0 +1,12 @@
+[Unit]
+Description=WAVE OS: Wi-Fi country from the time zone (M5's image sets AE on every device)
+Documentation=man:raspi-config
+After=local-fs.target
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/wave-wifi auto-country
+
+[Install]
+WantedBy=multi-user.target

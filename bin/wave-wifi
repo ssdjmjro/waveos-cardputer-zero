@@ -1,0 +1,383 @@
+#!/usr/bin/python3
+"""wave-wifi: see why Wi-Fi does not connect, and connect through the right adapter.
+
+  wave-wifi                     check adapters, drivers, country and nearby networks
+  wave-wifi connect "Name"      connect (asks the password); picks the adapter that hears it
+  wave-wifi connect "Name" --wpa2   force WPA2 (for WPA2/WPA3 routers some chips cannot join)
+  wave-wifi country [XX]        set the Wi-Fi country (default: from your time zone)
+  wave-wifi country auto        follow the time zone again (what WAVE does until you pick one)
+  wave-wifi log                 the last connection attempts, in plain words
+
+The CardputerZero's own Wi-Fi is 2.4 GHz only: a 5 GHz network needs a USB adapter, and only
+that adapter can join it.
+"""
+import getpass, glob, os, re, subprocess, sys
+
+BOLD, DIM, OK, BAD, WARN, END = ("\033[1m", "\033[2m", "\033[32m", "\033[31m", "\033[33m", "\033[0m") \
+    if sys.stdout.isatty() else ("",) * 6
+CMDLINE = "/boot/firmware/cmdline.txt"
+CHOICE = "/var/lib/waveos/wifi-country"      # "auto XX" (WAVE followed the time zone) or "manual XX"
+M5_DEFAULT = "AE"                            # what M5's image sets on every device
+
+
+def run(args, timeout=40, input=None):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=input)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except FileNotFoundError:
+        return 127, f"{args[0]} not found"
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+
+
+def terse(line):
+    """Split one line of `nmcli -t` output (fields separated by ':', '\\:' escaped)."""
+    out, cur, esc = [], "", False
+    for ch in line:
+        if esc: cur += ch; esc = False
+        elif ch == "\\": esc = True
+        elif ch == ":": out.append(cur); cur = ""
+        else: cur += ch
+    return out + [cur]
+
+
+def read(path):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return ""
+
+
+# --------------------------------------------------------------------------------------------
+def adapters():
+    """Every Wi-Fi interface: name, driver, bus, USB id, bands, NetworkManager state."""
+    nm = {}
+    rc, out = run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"])
+    for line in out.splitlines():
+        f = terse(line)
+        if len(f) == 4 and f[1] == "wifi":
+            nm[f[0]] = (f[2], f[3])
+    found = []
+    for wl in sorted(glob.glob("/sys/class/net/*/wireless")):
+        dev = wl.split("/")[4]
+        sysdev = os.path.realpath(f"/sys/class/net/{dev}/device")
+        driver = os.path.basename(os.path.realpath(f"/sys/class/net/{dev}/device/driver")) or "?"
+        usb = "/usb" in sysdev
+        usbid = ""
+        if usb:
+            p = sysdev
+            while p != "/" and not os.path.exists(os.path.join(p, "idVendor")):
+                p = os.path.dirname(p)
+            usbid = f"{read(os.path.join(p, 'idVendor'))}:{read(os.path.join(p, 'idProduct'))}"
+        phy = read(f"/sys/class/net/{dev}/phy80211/name")
+        bands, sae = set(), False
+        if phy:
+            rc, info = run(["iw", "phy", phy, "info"])
+            for m in re.finditer(r"\* (\d{4})(?:\.\d+)? MHz \[\d+\](?! \(disabled\))", info):
+                f = int(m.group(1))
+                bands.add("2.4 GHz" if f < 3000 else "5 GHz" if f < 5950 else "6 GHz")
+            sae = "SAE" in info or "00-0f-ac:8" in info
+        state, con = nm.get(dev, ("not managed", ""))
+        found.append(dict(dev=dev, driver=driver, usb=usb, usbid=usbid, bands=bands, sae=sae,
+                          state=state, con=con if con not in ("", "--") else ""))
+    return found
+
+
+def stray_usb():
+    """USB devices with a vendor-specific interface and no driver: often an unsupported adapter,
+    or one still in its 'driver CD' mode."""
+    wifi_vendors = {"0bda", "0e8d", "148f", "2357", "7392", "0846", "2001", "0cf3", "13b1", "050d",
+                    "2604", "0b05", "2c4e", "3574", "35bc", "1a40"}
+    out = []
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        vid, pid = read(f"{d}/idVendor"), read(f"{d}/idProduct")
+        if vid not in wifi_vendors:
+            continue
+        ifs = glob.glob(f"{d}:*")
+        cdrom = any(read(f"{i}/bInterfaceClass") == "08" for i in ifs)
+        unbound = [i for i in ifs if read(f"{i}/bInterfaceClass") == "ff" and not os.path.exists(f"{i}/driver")]
+        if cdrom or unbound:
+            out.append((f"{vid}:{pid}", read(f"{d}/product") or read(f"{d}/manufacturer") or "USB device", cdrom))
+    return out
+
+
+def country():
+    rc, out = run(["iw", "reg", "get"])
+    m = re.search(r"country (\w\w):", out)
+    now = m.group(1) if m else "?"
+    boot = re.search(r"cfg80211\.ieee80211_regdom=(\w+)", read(CMDLINE))
+    return now, boot.group(1) if boot else ""
+
+
+def tz_country():
+    tz = ""
+    rc, out = run(["timedatectl", "show", "-p", "Timezone", "--value"])
+    tz = out.strip() if rc == 0 else ""
+    if not tz and os.path.islink("/etc/localtime"):
+        tz = os.path.realpath("/etc/localtime").split("zoneinfo/")[-1]
+    for tab in ("/usr/share/zoneinfo/zone1970.tab", "/usr/share/zoneinfo/zone.tab"):
+        for line in read(tab).splitlines():
+            f = line.split("\t")
+            if len(f) >= 3 and f[2] == tz:
+                return f[0].split(",")[0], tz
+    return "", tz
+
+
+def networks(rescan=True):
+    """SSID -> list of (device, freq MHz, signal, security, in use)."""
+    if rescan:
+        run(["nmcli", "dev", "wifi", "rescan"], 15)
+    rc, out = run(["nmcli", "-t", "-f", "IN-USE,SSID,FREQ,SIGNAL,SECURITY,DEVICE", "dev", "wifi", "list",
+                   "--rescan", "no"])
+    nets = {}
+    for line in out.splitlines():
+        f = terse(line)
+        if len(f) != 6 or not f[1]:
+            continue
+        freq = int(re.sub(r"\D", "", f[2]) or 0)
+        nets.setdefault(f[1], []).append(dict(dev=f[5], freq=freq, signal=int(f[3] or 0),
+                                              security=f[4] or "open", in_use=f[0] == "*"))
+    return nets
+
+
+def band(freq):
+    return "2.4 GHz" if freq < 3000 else "5 GHz" if freq < 5950 else "6 GHz"
+
+
+# --------------------------------------------------------------------------------------------
+def check():
+    print(f"{BOLD}Wi-Fi adapters{END}")
+    ads = adapters()
+    if not ads:
+        print(f"  {BAD}none found{END}")
+    for a in ads:
+        kind = f"USB adapter {a['usbid']}" if a["usb"] else "built-in"
+        bands = " + ".join(sorted(a["bands"])) or "no usable band"
+        st = a["state"] + (f" to {a['con']}" if a["con"] else "")
+        col = OK if a["state"].startswith("connected") else DIM
+        print(f"  {a['dev']:7} {kind}, driver {a['driver']}, {bands}{', WPA3' if a['sae'] else ''}"
+              f"  {col}{st}{END}")
+    has5 = any("5 GHz" in a["bands"] for a in ads)
+    usb_ads = [a for a in ads if a["usb"]]
+    for vidpid, name, cdrom in stray_usb():
+        if cdrom:
+            print(f"  {WARN}{vidpid} {name}: the adapter is in its 'driver CD' mode.{END} Fix:\n"
+                  f"      sudo usb_modeswitch -KW -v {vidpid.split(':')[0]} -p {vidpid.split(':')[1]}\n"
+                  "      (then unplug it and plug it in again if it still shows no Wi-Fi)")
+        else:
+            print(f"  {WARN}{vidpid} {name}: plugged in, but Linux has no driver for it.{END}"
+                  " This adapter can't work here; adapters with Realtek RTL8811CU/8821CU/8822BU,"
+                  " RTL8812AU or MediaTek MT7612U/MT7921AU chips do.")
+    if usb_ads and not any("5 GHz" in a["bands"] for a in usb_ads):
+        print(f"  {WARN}The USB adapter is 2.4 GHz only: it cannot join 5 GHz networks.{END}")
+
+    now, boot = country()
+    cc, tz = tz_country()
+    print(f"\n{BOLD}Country{END}  Wi-Fi rules: {now}" + (f" (set at boot: {boot})" if boot else ""))
+    if cc and boot != cc:
+        why = " M5's image sets AE (United Arab Emirates) on every device." if boot == "AE" else ""
+        print(f"  {WARN}Your time zone ({tz}) says {cc}.{END}{why} The wrong country can hide or"
+              f" block some 5 GHz channels. Fix:  wave-wifi country {cc}")
+
+    print(f"\n{BOLD}Networks nearby{END} {DIM}(scanning…){END}", flush=True)
+    nets = networks()
+    if not nets:
+        print("  none (is Wi-Fi turned on? Settings > Wi-Fi, or: nmcli radio wifi on)")
+    rows = sorted(nets.items(), key=lambda kv: -max(x["signal"] for x in kv[1]))
+    for ssid, seen in rows[:14]:
+        best = max(seen, key=lambda x: x["signal"])
+        bands = sorted({band(x["freq"]) for x in seen})
+        devs = sorted({x["dev"] for x in seen})
+        sec = best["security"]
+        note = []
+        if bands == ["5 GHz"] and not has5:
+            note.append(f"{WARN}5 GHz only: needs a USB adapter{END}")
+        if "WPA3" in sec and "WPA2" in sec:
+            note.append(f"{WARN}WPA2/WPA3: if it fails, use --wpa2{END}")
+        elif "WPA3" in sec and not any(a["sae"] for a in ads if a["dev"] in devs):
+            note.append(f"{BAD}WPA3 only: this adapter can't do WPA3; set the router to WPA2/WPA3{END}")
+        if any(x["in_use"] for x in seen):
+            note.append(f"{OK}connected{END}")
+        print(f"  {ssid[:24]:24} {best['signal']:3}%  {'/'.join(b.split()[0] for b in bands):9}"
+              f" {sec[:14]:14} via {','.join(devs)}  {'  '.join(note)}")
+    if has5 is False and any(band(x["freq"]) == "5 GHz" for s in nets.values() for x in s):
+        print(f"  {DIM}(5 GHz networks are heard but no adapter here can join them){END}")
+    print(f"\nConnect from here:  {BOLD}wave-wifi connect \"Name\"{END}   "
+          f"Last attempts:  {BOLD}wave-wifi log{END}")
+    return 0
+
+
+def explain(out):
+    o = out.lower()
+    if "secrets were required" in o or "802-11-wireless-security.psk" in o and "invalid" in o \
+            or "wrong password" in o or "4-way handshake" in o:
+        return "the password was not accepted (check it, it is case-sensitive)"
+    if "no network with ssid" in o:
+        return "the adapter does not hear that network (too far, wrong band, or hidden: add --hidden)"
+    if "key-mgmt" in o:
+        return "the security type did not match: try again with --wpa2"
+    if "timeout" in o or "timed out" in o:
+        return "the router did not answer in time (weak signal, or WPA3: try --wpa2)"
+    if "ip configuration could not be reserved" in o or "ip-config" in o or "dhcp" in o:
+        return "joined, but the router gave no address (DHCP): restart the router or check its client limit"
+    if "not authorized" in o:
+        return "not allowed to change networks: run it with sudo"
+    return out.splitlines()[-1] if out else "unknown error"
+
+
+def connect(argv):
+    if not argv:
+        print('usage: wave-wifi connect "Network name" [--wpa2] [--hidden] [--via wlan1]'); return 2
+    ssid = argv[0]; wpa2 = "--wpa2" in argv; hidden = "--hidden" in argv
+    via = argv[argv.index("--via") + 1] if "--via" in argv and argv.index("--via") + 1 < len(argv) else ""
+    nets = networks()
+    seen = nets.get(ssid, [])
+    ads = {a["dev"]: a for a in adapters()}
+    if not via:
+        if seen:      # the adapter that hears it best, 5 GHz preferred when both bands are heard
+            via = max(seen, key=lambda x: (x["freq"] > 3000 and "5 GHz" in ads.get(x["dev"], {}).get("bands", ()),
+                                           x["signal"]))["dev"]
+        elif not hidden:
+            close = [s for s in nets if s.lower() == ssid.lower()]
+            print(f"{BAD}No adapter hears \"{ssid}\".{END}" +
+                  (f" Did you mean \"{close[0]}\"? (names are case-sensitive)" if close else
+                   " Check the name, move closer, or add --hidden for a hidden network."))
+            return 1
+    sec = max(seen, key=lambda x: x["signal"])["security"] if seen else "WPA2"
+    pw = "" if sec == "open" else getpass.getpass(f"Password for {ssid}: ")
+    where = f" via {via}" + (f" ({'USB' if ads[via]['usb'] else 'built-in'})" if via in ads else "")
+    print(f"Connecting to {ssid}{where}…", flush=True)
+
+    run(["nmcli", "con", "delete", "id", ssid], 10)          # a stale profile is the usual leftover
+    if wpa2 or "WPA3" in sec and "WPA2" in sec and via in ads and not ads[via]["sae"]:
+        rc, out = connect_wpa2(ssid, pw, via, hidden)
+    else:
+        args = ["nmcli", "--wait", "30", "dev", "wifi", "connect", ssid]
+        if pw: args += ["password", pw]
+        if via: args += ["ifname", via]
+        if hidden: args += ["hidden", "yes"]
+        rc, out = run(args, 40)
+        if rc != 0 and pw and "secrets were required" not in out.lower():
+            print(f"{DIM}first try: {explain(out)}; trying again as WPA2…{END}", flush=True)
+            run(["nmcli", "con", "delete", "id", ssid], 10)
+            rc, out = connect_wpa2(ssid, pw, via, hidden)
+    if rc == 0:
+        ip = run(["ip", "-4", "-o", "addr", "show", via])[1].split() if via else []
+        addr = next((ip[i + 1] for i, w in enumerate(ip) if w == "inet"), "")
+        print(f"{OK}Connected to {ssid}{END}" + (f", address {addr.split('/')[0]}" if addr else "") +
+              ". It reconnects by itself from now on.")
+        return 0
+    run(["nmcli", "con", "delete", "id", ssid], 10)          # never keep a wrong password
+    print(f"{BAD}Could not connect:{END} {explain(out)}")
+    return 1
+
+
+def connect_wpa2(ssid, pw, via, hidden):
+    args = ["nmcli", "con", "add", "type", "wifi", "con-name", ssid, "ssid", ssid]
+    if via: args += ["ifname", via]
+    if hidden: args += ["802-11-wireless.hidden", "yes"]
+    if pw: args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", pw, "wifi-sec.pmf", "optional"]
+    rc, out = run(args, 20)
+    if rc != 0:
+        return rc, out
+    return run(["nmcli", "--wait", "30", "con", "up", "id", ssid], 40)
+
+
+def remember(how, cc):
+    try:
+        os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
+        with open(CHOICE, "w") as f:
+            f.write(f"{how} {cc}\n")
+    except OSError:
+        pass
+
+
+def auto_country():
+    """At boot (root): follow the time zone while the country is M5's default or one WAVE chose
+    itself. A country picked with `wave-wifi country XX` is never changed."""
+    choice = read(CHOICE).split()
+    if choice[:1] == ["manual"] or os.geteuid() != 0 or not os.path.exists(CMDLINE):
+        return 0
+    cc, tz = tz_country()
+    boot = country()[1]
+    ours = boot in (M5_DEFAULT, "") or choice == ["auto", boot]
+    if not cc or not ours or cc == boot:
+        return 0
+    if subprocess.run(["raspi-config", "nonint", "do_wifi_country", cc],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        remember("auto", cc)
+        print(f"wave-wifi: Wi-Fi country {boot or 'unset'} -> {cc} (time zone {tz})")
+    return 0
+
+
+def set_country(argv):
+    if argv and argv[0] == "auto":
+        if os.geteuid() != 0:
+            return subprocess.run(["sudo", sys.argv[0], "country", "auto"]).returncode
+        remember("auto", country()[1]); return auto_country()
+    cc = (argv[0] if argv else tz_country()[0]).upper()
+    if not re.fullmatch(r"[A-Z]{2}", cc or ""):
+        print("usage: wave-wifi country XX   (two letters, e.g. US, GB, DE, CN, JP)"); return 2
+    if not any(l.startswith(cc + "\t") for l in read("/usr/share/zoneinfo/iso3166.tab").splitlines()):
+        print(f"{cc} is not a country code"); return 2
+    cmd = ["raspi-config", "nonint", "do_wifi_country", cc]
+    if os.geteuid() != 0:
+        cmd = ["sudo"] + cmd
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        if os.geteuid() == 0:
+            remember("manual", cc)
+        else:
+            subprocess.run(["sudo", "sh", "-c", f'mkdir -p /var/lib/waveos && echo "manual {cc}" > {CHOICE}'])
+        print(f"{OK}Wi-Fi country set to {cc}{END} (now and at every boot).")
+    return rc
+
+
+def log(argv):
+    rc, out = run(["journalctl", "--user", "-u", "APPLaunch.service", "-g", "wifi-connect", "-n", "80",
+                   "--no-pager", "-o", "cat"])
+    tries = {}
+    for line in out.splitlines():
+        m = re.search(r"id=(\d+) stage=(\S+) rc=(-?\d+).*?(target=\"[^\"]*\"|output=\".*\")?$", line)
+        if m:
+            tries.setdefault(m.group(1), []).append((m.group(2), m.group(3), line))
+    if not tries:
+        print("No connection attempts from Settings in this boot's log.")
+    for tid, steps in list(tries.items())[-3:]:
+        target = next((re.search(r'target="([^"]*)"', l).group(1) for s, r, l in steps if s == "begin"), "?")
+        outs = [re.search(r'output="(.*)"', l).group(1) for s, r, l in steps if s == "activate-end" and 'output="' in l]
+        final = next((r for s, r, l in steps if s == "complete"), "?")
+        verdict = f"{OK}connected{END}" if final == "0" else f"{BAD}failed{END}: " + explain(outs[-1].replace("\\n", "\n") if outs else "")
+        print(f"  {target}: {verdict}")
+    rc, out = run(["journalctl", "-u", "NetworkManager", "-n", "400", "--no-pager", "-o", "cat"])
+    if rc == 0:
+        keep = [l for l in out.splitlines() if re.search(r"state change|reason|failed|auth|association|SAE|disconnect", l, re.I)]
+        if keep:
+            print(f"\n{BOLD}NetworkManager{END} {DIM}(last lines){END}")
+            for l in keep[-12:]:
+                print("  " + l[:150])
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if a and a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return 0
+    if not a or a[0] == "check":
+        return check()
+    if a[0] == "connect":
+        return connect(a[1:])
+    if a[0] == "country":
+        return set_country(a[1:])
+    if a[0] == "log":
+        return log(a[1:])
+    if a[0] == "auto-country":
+        return auto_country()
+    print(__doc__.strip()); return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

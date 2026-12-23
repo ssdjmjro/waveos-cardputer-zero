@@ -33,8 +33,8 @@ PALETTE = {
     "brightbrown": (255, 222, 140), "brightyellow": (255, 222, 140), "brightblue": (140, 186, 255),
     "brightmagenta": (214, 170, 255), "brightcyan": (150, 245, 255), "brightwhite": (250, 252, 255),
 }
-DEFAULT_FG = (228, 233, 246)
-DEFAULT_BG = (6, 7, 12)
+DEFAULT_FG = (232, 232, 235)
+DEFAULT_BG = (0, 0, 0)
 OSC8_RE = re.compile(rb"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
 OSC52_RE = re.compile(rb"\x1b\]52;[a-z0-9]*;([A-Za-z0-9+/=\s]*)(?:\x07|\x1b\\)")
 URL_RE = re.compile(r"https?://[^\s<>\"'`│]+")
@@ -677,7 +677,7 @@ class TermScreen(ui.Screen):
         for i in range(5):                                   # travelling dots
             a = 0.25 + 0.75 * max(0.0, 1 - abs(((t * 1.6) % 1.6) * 5 - i - 1) / 2.0)
             x = W // 2 - 24 + i * 12
-            c.rect((x - 3, 98, x + 3, 104), 3, fill=T.lerp(T.PANEL2, T.CYAN, min(1.0, a)))
+            c.rect((x - 3, 98, x + 3, 104), 3, fill=T.lerp(T.PANEL2, T.ACCENT, min(1.0, a)))
         c.text((W // 2, 120), f"{int(t)} s", "regular", 11, T.DIM, "mm")
         if self.start_hint:
             c.text((W // 2, 138), self.start_hint, "regular", 10, T.FAINT, "mm")
@@ -750,11 +750,10 @@ class TermScreen(ui.Screen):
             x += span
 
     def _draw_bar(self, img):
-        bar = Image.new("RGB", (W, BAR_H), (9, 11, 19))
+        bar = Image.new("RGB", (W, BAR_H), (10, 10, 11))
         d = ImageDraw.Draw(bar)
-        f, fs = T.font("medium", 9), T.font("regular", 9)
-        st = sysinfo.status_text()
-        right = W - 4 - T.text_w(fs, st) - 10           # tabs stop short of the clock
+        f = T.font("medium", 9)
+        right = ui.draw_status(bar, W - 5, 0, small=True) - 10     # tabs stop short of the clock
         tabs = self.sessions
         x = 4
         share = max(44, (right - x) // max(1, len(tabs)) - 12)   # equal room for each tab
@@ -764,12 +763,11 @@ class TermScreen(ui.Screen):
             if x + tw + 8 > right:
                 break
             if i == self.cur:
-                bar.paste(T.hgradient(tw + 8, 1, T.CYAN, T.VIOLET), (x, BAR_H - 1))
+                bar.paste(tuple(T.ACCENT), (x, BAR_H - 1, x + tw + 8, BAR_H))
                 d.text((x + 4, 0), t, font=f, fill=T.TEXT)
             else:
                 d.text((x + 4, 0), t, font=f, fill=T.FAINT)
             x += tw + 12
-        d.text((W - 4, 0), st, font=fs, fill=T.DIM, anchor="ra")
         img.paste(bar, (0, 0))
 
     def _draw_scroll_marker(self, img, s):
@@ -777,6 +775,6 @@ class TermScreen(ui.Screen):
         f = T.font("medium", 9)
         t = f"▲ {s.scroll}/{hist}"
         tw = T.text_w(f, t) + 10
-        box = Image.new("RGB", (tw, 13), (20, 24, 40))
-        ImageDraw.Draw(box).text((5, 1), t, font=f, fill=T.CYAN)
+        box = Image.new("RGB", (tw, 13), (36, 36, 39))
+        ImageDraw.Draw(box).text((5, 1), t, font=f, fill=T.ACCENT)
         img.paste(box, (W - tw - 3, H - 16))

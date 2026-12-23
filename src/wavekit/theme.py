@@ -5,21 +5,45 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 SHARE = os.environ.get("WAVE_SHARE", "/usr/share/waveos")
 
-BG = (5, 6, 11)
-BG2 = (10, 12, 21)
-PANEL = (15, 18, 30)
-PANEL2 = (22, 26, 42)
-LINE = (38, 44, 66)
-TEXT = (236, 240, 252)
-DIM = (138, 148, 172)
-FAINT = (78, 86, 108)
-CYAN = (64, 232, 255)
-BLUE = (88, 150, 255)
-VIOLET = (156, 110, 255)
-PINK = (236, 110, 220)
-GREEN = (84, 232, 168)
-AMBER = (255, 196, 92)
-RED = (255, 92, 122)
+# Monochrome: true black, white and neutral greys, after the line-wave artwork. The accent is
+# white; colour is kept for meaning only (green ok, amber warning, red error).
+BG = (0, 0, 0)
+BG2 = (8, 8, 9)
+PANEL = (16, 16, 17)
+PANEL2 = (28, 28, 30)
+LINE = (46, 46, 49)
+TEXT = (245, 245, 247)
+DIM = (142, 142, 147)
+FAINT = (86, 86, 91)
+SEL = (242, 242, 244)          # the selection: a white pill with black text
+SEL_TEXT = (6, 6, 7)
+SEL_DIM = (88, 88, 94)
+# the old accent names, now white to silver, so every gradient helper turns monochrome
+CYAN = (250, 250, 252)
+BLUE = (210, 210, 214)
+VIOLET = (150, 150, 156)
+PINK = (190, 190, 196)
+GREEN = (102, 214, 140)
+AMBER = (255, 190, 80)
+RED = (255, 96, 88)
+
+# A touch of colour on the black and white: each WAVE app has its own accent, used for its icons,
+# the hairline under its title and the selected icon tile. Everything else stays monochrome.
+ACCENTS = {
+    "terminal": (98, 226, 140),    # green
+    "files": (255, 201, 77),       # yellow
+    "ssh": (86, 176, 255),         # blue
+    "python": (79, 209, 197),      # teal
+    "ir": (255, 156, 72),          # orange
+    "claude": (232, 138, 100),     # clay
+    "gemini": (160, 142, 255),     # violet
+}
+ACCENT = TEXT
+
+
+def set_accent(app):
+    global ACCENT
+    ACCENT = ACCENTS.get(app, TEXT)
 
 FONT_DIRS = [os.path.join(SHARE, "fonts"), "/usr/share/fonts/opentype/inter", "/usr/share/fonts/truetype/inter",
              "/usr/share/APPLaunch/share/font", "/usr/share/fonts/truetype/dejavu",
@@ -29,7 +53,10 @@ FONT_DIRS = [os.path.join(SHARE, "fonts"), "/usr/share/fonts/opentype/inter", "/
 UI_FONTS = {
     "regular": ["Inter-Regular.otf", "Inter-Regular.ttf", "InterVariable.ttf", "Inter.ttc", "DejaVuSans.ttf"],
     "medium": ["Inter-Medium.otf", "Inter-Medium.ttf", "Inter-SemiBold.otf", "Montserrat-Bold.ttf", "DejaVuSans.ttf"],
+    "semibold": ["Inter-SemiBold.otf", "Inter-SemiBold.ttf", "Inter-Bold.otf", "Montserrat-Bold.ttf",
+                 "DejaVuSans-Bold.ttf"],
     "bold": ["Inter-Bold.otf", "Inter-Bold.ttf", "Inter-SemiBold.otf", "Montserrat-Bold.ttf", "DejaVuSans-Bold.ttf"],
+    "light": ["InterDisplay-Light.otf", "Inter-Light.otf", "Inter-Regular.otf", "DejaVuSans.ttf"],
     "mono": ["JetBrainsMono-Regular.ttf", "DejaVuSansMono.ttf"],
     "monob": ["JetBrainsMono-Bold.ttf", "DejaVuSansMono-Bold.ttf"],
 }
@@ -189,9 +216,15 @@ def background(name=None):
 
 
 def current_wallpaper():
+    """The wallpaper named in settings.json if it is installed, else the line wave (older
+    releases had "neon" and "glow"; a saved choice of those falls back here)."""
+    name = "mono"
     try:
         import json
         with open(os.path.expanduser("~/.config/waveos/settings.json")) as f:
-            return json.load(f).get("wallpaper", "neon")
-    except (OSError, ValueError):
-        return "neon"
+            name = json.load(f).get("wallpaper", name)
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not isinstance(name, str) or not os.path.exists(os.path.join(SHARE, "bg", f"{name}.png")):
+        name = "mono"
+    return name

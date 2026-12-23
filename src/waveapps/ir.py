@@ -324,7 +324,7 @@ class Sweep(ui.Screen):
             for k in (0.0, 0.5):
                 ph = ((time.monotonic() / 1.1) + k) % 1.0
                 r = int(30 + ph * 22)
-                col = T.lerp(T.CYAN if k == 0 else T.VIOLET, T.BG, ph ** 0.8)
+                col = T.lerp(T.ACCENT if k == 0 else T.lerp(T.ACCENT, T.BG, 0.4), T.BG, ph ** 0.8)
                 c.d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=col, width=2)
         c.icon(self.glyph, cx - 30, ui.HEADER + 16, 60, glow=not self.paused and not self.done)
         x = 112
@@ -336,7 +336,7 @@ class Sweep(ui.Screen):
             c.text((x, ui.HEADER + 12), state, "bold", 16, T.TEXT)
             c.text((x, ui.HEADER + 34), f"Code {min(self.i + 1, n)} of {n}", "regular", 11, T.DIM)
             if n and self.i < n:
-                c.text((x, ui.HEADER + 50), irlib.describe(self.codes[min(self.i, n - 1)]), "mono", 10, T.CYAN)
+                c.text((x, ui.HEADER + 50), irlib.describe(self.codes[min(self.i, n - 1)]), "mono", 10, T.ACCENT)
             left = max(0, n - self.i) * 0.2
             if not self.done:
                 c.text((x, ui.HEADER + 66), f"about {int(left)} s left", "regular", 10, T.FAINT)
@@ -346,7 +346,7 @@ class Sweep(ui.Screen):
         if n:
             w = int((ui.W - 20) * min(self.i, n) / n)
             if w > 6:
-                c.gradient_rect((10, y, 10 + w, y + 6), 3)
+                c.rect((10, y, 10 + w, y + 6), 3, fill=T.ACCENT)
         c.text((ui.W // 2, y - 9), "Aim the top of the device at it. Enter when it reacts.", "regular", 9, T.DIM, "mm")
         c.footer(self.hints)
 
@@ -429,22 +429,20 @@ def draw_grid(c, tiles, sel, flash=None, cols=4):
         x0 = 4 + col * tw
         y0 = top + (r - first_row) * th
         box = (x0 + 2, y0 + 2, x0 + tw - 2, y0 + th - 2)
-        if i == sel:
-            c.gradient_outline(box, 6, 1, (20, 26, 46) if flash != i else (40, 70, 110))
+        on = i == sel
+        if on:                                    # selected key: white; a send flashes it grey
+            c.tile(box, 8, (170, 170, 176) if flash == i else T.SEL, T.SEL)
         else:
-            c.rect(box, 9, fill=(14, 17, 29), outline=(30, 35, 54))
+            c.tile(box, 8, (18, 18, 20), (40, 40, 44))
         cx = (box[0] + box[2]) // 2
         if g:
-            if i == sel:
-                c.icon(g, cx - 8, box[1] + 5, 16, glow=True)
-            else:
-                c.icon(g, cx - 8, box[1] + 5, 16, color=T.DIM)
+            c.icon(g, cx - 8, box[1] + 5, 16, color=T.SEL_TEXT if on else (176, 176, 182))
             ty = box[1] + 27
         else:
             ty = box[1] + (box[3] - box[1]) // 2 - 1
         f = T.font("medium", 10)
-        c.text((cx, ty), T.ellipsize(f, label, tw - 10), "medium", 10 if g else 12,
-               T.TEXT if i == sel else (200, 206, 224), "mm")
+        c.text((cx, ty), T.ellipsize(f, label, tw - 10), "semibold" if on else "medium", 10 if g else 12,
+               T.SEL_TEXT if on else (206, 206, 212), "mm")
         if note and i == sel and g:
             pass
     total_rows = (len(tiles) + cols - 1) // cols
@@ -452,7 +450,7 @@ def draw_grid(c, tiles, sel, flash=None, cols=4):
         track = area_h - 4
         th2 = max(10, track * rows_vis // total_rows)
         ty = top + 2 + (track - th2) * first_row // max(1, total_rows - rows_vis)
-        c.gradient_rect((ui.W - 3, ty, ui.W - 1, ty + th2), 1)
+        c.rect((ui.W - 3, ty, ui.W - 1, ty + th2), 1, fill=(150, 150, 156))
 
 
 # ------------------------------------------------------------------------------- remotes
@@ -702,7 +700,7 @@ def wave_plot(c, d, box):
         x += v * scale
         level ^= 1
     pts.append((x, lo))
-    c.d.line(pts, fill=T.CYAN, width=1)
+    c.d.line(pts, fill=T.ACCENT, width=1)
 
 
 class Learn(RxScreen):
@@ -764,7 +762,7 @@ class Learn(RxScreen):
             for i in range(3):
                 r = 10 + ((t * 30 + i * 14) % 42)
                 a = max(0.0, 1 - r / 52)
-                col = T.lerp(T.BG, T.CYAN, a)
+                col = T.lerp(T.BG, T.ACCENT, a)
                 c.d.arc([ui.W // 2 - r, 70 - r, ui.W // 2 + r, 70 + r], 200, 340, fill=col, width=2)
             c.icon("ir", ui.W // 2 - 14, 64, 28, glow=True)
             c.text((ui.W // 2, 112), "Point your remote at the top edge", "medium", 12, T.TEXT, "mm")
@@ -774,7 +772,7 @@ class Learn(RxScreen):
             ok = s.get("type") == "parsed"
             c.icon("check" if ok else "wave", 14, ui.HEADER + 10, 22, glow=True)
             c.text((44, ui.HEADER + 9), s.get("protocol", "Raw signal") if ok else "Raw signal", "bold", 15)
-            c.text((44, ui.HEADER + 28), irlib.describe(s), "mono", 10, T.CYAN)
+            c.text((44, ui.HEADER + 28), irlib.describe(s), "mono", 10, T.ACCENT)
             wave_plot(c, self.raw or [], (14, ui.HEADER + 50, ui.W - 14, ui.HEADER + 82))
             c.text((14, ui.HEADER + 92), f"{len(self.raw or [])} edges · {sum(self.raw or [0]) / 1000:.1f} ms",
                    "regular", 10, T.DIM)
@@ -850,13 +848,14 @@ class Sniffer(RxScreen):
         else:
             y = ui.HEADER + 3
             for i, e in enumerate(self.log[:5]):
-                if i == self.sel:
-                    c.gradient_outline((6, y, ui.W - 6, y + 23), 5, 1, (18, 22, 38))
+                on = i == self.sel
+                if on:
+                    c.img.paste(T.SEL, (6, y, ui.W - 6, y + 23), T.rrect_mask(ui.W - 12, 23, 7))
                 s = e["sig"]
                 ago = int(time.time() - e["t"])
-                c.text((14, y + 3), irlib.describe(s), "mono", 10, T.TEXT if i == self.sel else (200, 206, 224))
+                c.text((14, y + 3), irlib.describe(s), "mono", 10, T.SEL_TEXT if on else (206, 206, 212))
                 c.text((14, y + 14), f"{ago}s ago" + (f" · ×{e['reps']}" if e["reps"] > 1 else ""),
-                       "regular", 8, T.DIM)
+                       "regular", 8, T.SEL_DIM if on else T.DIM)
                 y += 25
         c.footer(self.hints)
 

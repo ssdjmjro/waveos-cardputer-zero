@@ -3,15 +3,30 @@
 *Unofficial: a community firmware, not made or endorsed by M5Stack.*
 
 A remix of M5Stack's official CardputerZero OS: same Debian trixie base, same launcher
-services, same App Store (Store apps install and run exactly as before), with a WAVE look,
-a vertical-list home screen and five prebuilt apps.
+services, same App Store (Store apps install and run exactly as before), with a monochrome
+WAVE look, a vertical-list home screen and seven prebuilt apps.
 
-**Home screen.** A vertical list replaces the carousel: Terminal, SSH Hosts, IR, Claude
-Code and Gemini first, then Settings and Store, then every other app (built-in and from
-the Store). Up/Down move, Left/Right jump a page, Enter opens. It is the stock launcher
+**Look.** Black and white after the line-wave artwork, set in Inter, with a touch of colour:
+every app has its own accent (Terminal green, Files yellow, SSH blue, Python teal, IR orange,
+Claude clay, Gemini violet; other apps get one from a soft palette) for its line icon on a
+dark tile, which stays the same when the row is selected, and inside a WAVE app for the
+hairline under its title. The wave
+sits in the middle of the screen behind the home list, the apps and the lock screen. The selection is a white pill with black text: it glides between rows and the
+inverted text follows it pixel by pixel (the rows under the pill are drawn again in black ink
+inside it). Store apps' own colourful icons keep their colours.
+
+**Home screen.** A vertical list replaces the carousel: **WAVE OS** (Terminal, Files, SSH
+Hosts, Python IDE, IR, Claude Code, Gemini, then Settings and Store, then the **M5Stack**
+folder) and **DOWNLOADS** (apps you installed from the Store, in install order). The
+M5Stack folder holds all of M5's own apps (SSH, Python, Camera, Music, LoRa…): Enter opens
+it, ESC goes back. Up/Down
+move, Left/Right jump a page, Enter opens. **Search:** start typing a name and the list
+filters to the matching apps (every app, the folder's too; names that start with what you typed first); Enter opens the
+highlighted one, Backspace deletes, ESC closes the search. F, X, Z and C stay the arrow keys
+until a search is open: type them with Shift, or press `/` to open an empty search first. It is the stock launcher
 (APPLaunch 0.6.111) rebuilt with `launcher/waveos-launcher.patch`, so Settings, sudo prompts,
-battery and Store handling work exactly as before. The lock screen gets a WAVE clock face and
-keeps M5's keys: any key wakes the screen, then Tab and Enter unlock it. The patch also makes
+battery and Store handling work exactly as before. The lock screen gets a large clock
+in the middle of the wave (the lines pass behind the digits) and keeps M5's keys: any key wakes the screen, then Tab and Enter unlock it. The patch also makes
 the whole launcher react the moment a key arrives (instead of on the next 33 ms poll) and
 animate at up to 60 fps instead of 30.
 
@@ -37,6 +52,39 @@ animate at up to 60 fps instead of 30.
 Already running M5's image? `sudo apt install ./waveos-zero_<version>_arm64.deb` adds the WAVE
 apps, theme and home screen (Claude Code and Gemini are then installed from their apps).
 Removing the package restores the stock look and launcher.
+
+### Wi-Fi
+
+The CardputerZero's own Wi-Fi is 2.4 GHz only; a 5 GHz network needs a USB Wi-Fi adapter
+(the kernel has drivers for Realtek RTL88xx/RTL8852, MediaTek MT76xx/MT792x and more), and the
+home screen's Wi-Fi settings connect through the adapter that hears the network best. If a
+network shows up but won't connect, run `wave-wifi` in Terminal: it lists the adapters, their
+drivers and bands, flags an adapter with no driver or stuck in its "driver CD" mode, and checks
+each network's band and security. `wave-wifi connect "Name"` connects through the right
+adapter (and retries a WPA2/WPA3 router as WPA2, which some chips need); `wave-wifi log` shows
+why the last attempts failed. M5's image sets the Wi-Fi country to AE (United Arab Emirates)
+on every device; WAVE follows your time zone instead until you pick one with
+`wave-wifi country XX`.
+
+### Updating (keeps your data)
+
+A new WAVE OS release does not need the card flashed again: it is one package that replaces
+only WAVE's own files (apps, theme, home screen). Your files, Wi-Fi, accounts, settings and
+Store apps stay as they are. In Terminal:
+
+```sh
+wave-update            # from 1.5.0 on: fetch the newest release, check its SHA-256, install it
+```
+
+From 1.3.0 (the first image), once:
+
+```sh
+curl -fLO https://github.com/ssdjmjro/waveos-cardputer-zero/releases/download/v1.5.0/waveos-zero_1.5.0_arm64.deb
+sudo apt install ./waveos-zero_1.5.0_arm64.deb
+```
+
+Installed from inside an app (Terminal), the new home screen starts when you close that app, so
+the install is never cut off by its own launcher restart.
 
 **Security.** M5's stock image starts two servers that give a root shell to anyone on the
 same network, without a password: `adbd` (Android Debug Bridge, TCP 5555, also over USB; a
@@ -79,13 +127,15 @@ A WAVE OS release built for that version brings the list home screen back.
 | App | What it does |
 | --- | --- |
 | **Terminal** | Login shell with tabs, three text sizes (up to 64x14 characters), truecolor, 2000 lines of scrollback. **Fn+H** opens the WAVE menu: show any link on screen as a QR code, paste text typed on your phone, scroll back, text size, new tab. |
-| **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and *This device*: its SSH server on/off, a password change, and its address as a QR code. Replaces the built-in SSH tile, which is hidden by default and can be turned back on in Settings. |
+| **Files** | A file manager for the card and USB drives. Places: Home, Downloads/Documents/Pictures, every mounted USB drive or card (with free space), and the whole system. In a folder: Enter opens (folders, text and code in a viewer, pictures fitted to the screen with zoom and next/previous), Esc goes up, Space marks several items, Tab opens the action menu, `/` filters by name. Shortcuts: **C** copy, **X** cut, **V** paste, **R** rename, **D** delete (asks first), **N** new folder, **I** info (size of a folder too), **H** hidden files, **S** sort (name, newest, largest), **T** a terminal in this folder. Text files open in nano from the viewer (**E**) or the menu, and `.sh`/`.py` files can run in a terminal. Replaces M5's file manager, which is hidden by default and can be turned back on in Settings. |
+| **Python IDE** | Write and run Python on the device. Scripts live in `~/Python` (four examples to start). The editor highlights Python, numbers lines, keeps indentation (and indents after `:`), and has undo (Ctrl+Z), find (Ctrl+F, Ctrl+N), go to line (Ctrl+G), comment (Ctrl+/), delete/duplicate line (Ctrl+K/D). **Ctrl+R** (or F5) saves and runs the script in a terminal, `input()` included; the output stays until you press a key, and after an error the cursor jumps to the line the traceback points at. Also the Python shell (REPL) and *Install a package* (pip, for your user; installs pip first if needed). Files opens `.py` files here too. |
+| **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and *This device*: its SSH server on/off, a password change, and its address as a QR code. M5's own SSH app is in the M5Stack folder. |
 | **IR** | **TV Off**: sweeps 700 power codes, most common first. **Universal remote**: TV, audio, projector, streaming, AC, fan and lights, where each button tries every known code; press Enter when it works to save that code. **Learn** any remote (protocol decoded, waveform shown). **Sniffer**: a live log of every IR signal nearby, which you can replay or save. **Library**: 9,000+ remotes from Flipper-IRDB. **Macros**: record button sequences with their timing. Remotes are Flipper Zero `.ir` files in `~/IR`. From SSH: `wave-ir list`, `wave-ir send "Living room TV" power`, `wave-ir macro "Movie night"`, `wave-ir tvoff`, `wave-ir learn`. |
 | **Claude Code** | Claude Code (native arm64 build, installed from Anthropic the first time you open the app) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
 | **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
 
-The theme replaces 73 launcher images: glowing gradient glyph icons, the WAVE wordmark, the
-wallpapers and boot logo, and a slim status bar. It's applied with `dpkg-divert`, so
+The theme replaces 73 launcher images: the colour icon tiles, the spaced WAVE wordmark, the
+wallpaper and boot logo, and a slim status bar. It's applied with `dpkg-divert`, so
 removing the package restores the stock look.
 
 ## Layout
@@ -148,7 +198,8 @@ gives a `/dev/lirc0` that loops sent IR back into the receiver.
 ## Credits
 
 WAVE OS code: MIT (`LICENSE`). The wallpaper artwork in `art/`, and the theme images made
-from it, are not covered by that license. IR library: [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB)
+from it, are not covered by that license. The theme generator uses Inter (`theme/fonts`,
+SIL OFL 1.1, see `theme/fonts/COPYRIGHT-Inter.txt`); the device uses Debian's `fonts-inter`. IR library: [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB)
 (CC0). Launcher, Store and the stock images in `theme/stock-images`: M5Stack (MIT); the
 launcher binary also contains third-party code under its own licenses (see `LICENSES/` in
 [CardputerZero/launcher](https://github.com/CardputerZero/launcher), including GPL-3.0 `tree.hh`),

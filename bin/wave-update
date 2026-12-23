@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+"""wave-update: install the newest WAVE OS release from GitHub over the running system.
+
+It replaces only WAVE's own files (apps, theme, home screen): your files, Wi-Fi, settings,
+Store apps and accounts stay as they are. No SD card flashing needed.
+
+  wave-update            update if a newer release exists
+  wave-update --check    only say whether one exists
+  wave-update --force    reinstall the newest release even if it is not newer
+"""
+import hashlib, json, os, re, subprocess, sys, tempfile, urllib.request
+
+REPO = "ssdjmjro/waveos-cardputer-zero"
+API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
+DEB = re.compile(r"^waveos-zero_([0-9][0-9A-Za-z.+~-]*)_arm64\.deb$")
+
+
+def say(msg):
+    print(f"wave-update: {msg}", flush=True)
+
+
+def fetch(url, accept="application/octet-stream"):
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "wave-update"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def newer(a, b):
+    """dpkg's version order: is a > b?"""
+    return subprocess.run(["dpkg", "--compare-versions", a, "gt", b]).returncode == 0
+
+
+def installed():
+    r = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "waveos-zero"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def newest_release():
+    """-> (version, deb asset, sha256 asset or None, release name) of the highest version."""
+    best = None
+    for rel in json.loads(fetch(API, "application/vnd.github+json")):
+        if rel.get("draft"):
+            continue
+        assets = {a["name"]: a for a in rel.get("assets", [])}
+        for name, a in assets.items():
+            m = DEB.match(name)
+            if m and (best is None or newer(m.group(1), best[0])):
+                best = (m.group(1), a, assets.get(name + ".sha256"), rel.get("name") or rel["tag_name"])
+    return best
+
+
+def main():
+    args = set(sys.argv[1:])
+    if args - {"--check", "--force"} or "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0 if args <= {"-h", "--help"} else 2
+    have = installed()
+    say(f"installed: {have or 'none'}; looking for releases of {REPO}")
+    try:
+        rel = newest_release()
+    except Exception as e:                       # no network, GitHub down, rate limit
+        say(f"cannot reach GitHub ({e}); is Wi-Fi connected?")
+        return 1
+    if not rel:
+        say("no WAVE OS package found in the releases")
+        return 1
+    ver, deb, sums, title = rel
+    if have and not newer(ver, have) and "--force" not in args:
+        say(f"up to date ({have} is the newest)")
+        return 0
+    say(f"newest: {ver} ({title})")
+    if "--check" in args:
+        return 0
+    if not sums:
+        say("the release has no .sha256 for the package: not installing an unchecked file")
+        return 1
+    with tempfile.TemporaryDirectory(prefix="wave-update-") as tmp:
+        os.chmod(tmp, 0o755)                     # apt's sandbox user must read the file
+        path = os.path.join(tmp, deb["name"])
+        say(f"downloading {deb['name']} ({deb['size'] // 1024} KB)")
+        data = fetch(deb["browser_download_url"])
+        want = fetch(sums["browser_download_url"]).decode().split()[0].lower()
+        got = hashlib.sha256(data).hexdigest()
+        if got != want:
+            say(f"checksum mismatch (got {got[:12]}…, release says {want[:12]}…): not installing")
+            return 1
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, 0o644)
+        say("checksum ok; installing (asks for your password)")
+        # WAVEOS_DEFER_RESTART: the home screen restarts when this app closes, not mid-install
+        rc = subprocess.run(["sudo", "env", "WAVEOS_DEFER_RESTART=1", "DEBIAN_FRONTEND=noninteractive",
+                             "apt-get", "install", "-y", "--allow-downgrades", path]).returncode
+    if rc != 0:
+        say(f"install failed (apt exit {rc}); nothing of yours was changed")
+        return rc
+    say(f"WAVE OS {ver} installed; your files and settings are as they were")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

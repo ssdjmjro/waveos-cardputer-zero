@@ -546,6 +546,106 @@ def _(g):
     g.line((38, 70), (62, 70)); g.line((40, 82), (60, 82))
 
 
+def _page(g):
+    """A page with a folded corner (the file glyphs draw on it)."""
+    g.line((26, 12), (60, 12), (78, 30), (78, 88), (26, 88), (26, 12))
+    g.line((58, 12), (58, 32), (78, 32))
+
+
+@glyph("file")
+def _(g):
+    _page(g)
+
+
+@glyph("doc")
+def _(g):
+    _page(g)
+    g.line((38, 50), (66, 50)); g.line((38, 62), (66, 62)); g.line((38, 74), (56, 74))
+
+
+@glyph("code")
+def _(g):
+    _page(g)
+    g.line((44, 50), (36, 62), (44, 74)); g.line((60, 50), (68, 62), (60, 74))
+
+
+@glyph("image")
+def _(g):
+    g.rect(12, 20, 88, 80, 10)
+    g.circle(66, 38, 7, fill=True)
+    g.line((16, 74), (40, 50), (58, 68), (68, 58), (86, 76))
+
+
+@glyph("video")
+def _(g):
+    g.rect(12, 26, 68, 74, 10)
+    g.poly((70, 44), (88, 32), (88, 68), (70, 56))
+
+
+@glyph("archive")
+def _(g):
+    g.rect(16, 18, 84, 84, 10)
+    g.line((16, 38), (84, 38))
+    g.rect(42, 50, 58, 64, 3)
+
+
+@glyph("usb")
+def _(g):
+    g.rect(30, 34, 70, 90, 8)
+    g.rect(38, 10, 62, 34, 3)
+    g.line((45, 20), (45, 24)); g.line((55, 20), (55, 24))
+
+
+@glyph("drive")
+def _(g):
+    g.rect(12, 30, 88, 74, 10)
+    g.line((12, 56), (88, 56))
+    g.circle(72, 65, 4, fill=True)
+
+
+@glyph("cut")
+def _(g):
+    g.circle(30, 72, 12); g.circle(70, 72, 12)
+    g.line((38, 62), (70, 14)); g.line((62, 62), (30, 14))
+
+
+@glyph("copy")
+def _(g):
+    g.rect(34, 30, 84, 88, 8)
+    g.line((18, 70), (18, 20), (64, 20))
+
+
+@glyph("paste")
+def _(g):
+    g.rect(20, 20, 80, 90, 8)
+    g.rect(36, 10, 64, 28, 4, fill=True)
+
+
+@glyph("info")
+def _(g):
+    g.circle(50, 50, 38)
+    g.circle(50, 32, 5, fill=True)
+    g.line((50, 46), (50, 70))
+
+
+@glyph("apps")
+def _(g):
+    for x, y in ((16, 16), (54, 16), (16, 54), (54, 54)):
+        g.rect(x, y, x + 30, y + 30, 8)
+
+
+@glyph("search")
+def _(g):
+    g.circle(42, 42, 24)
+    g.line((60, 60), (84, 84))
+
+
+@glyph("sort")
+def _(g):
+    g.line((30, 16), (30, 84)); g.line((16, 70), (30, 84), (44, 70))
+    g.line((58, 30), (86, 30)); g.line((58, 50), (80, 50)); g.line((58, 70), (72, 70))
+
+
 @glyph("question")
 def _(g):
     g.arc(50, 36, 20, 180, 400)

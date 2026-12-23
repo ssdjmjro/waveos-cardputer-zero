@@ -12,25 +12,25 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WAVE · {title}</title>
 <style>
-:root{{--c:#40e8ff;--v:#9c6eff}}
+:root{{--c:#f5f5f7;--v:#a0a0a6}}
 *{{box-sizing:border-box}}
-body{{margin:0;min-height:100vh;background:radial-gradient(120% 80% at 70% 0%,#14183a 0%,#05060b 60%);
-color:#eef2ff;font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px}}
+body{{margin:0;min-height:100vh;background:radial-gradient(120% 80% at 70% 0%,#1c1c1f 0%,#000 60%);
+color:#f5f5f7;font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px}}
 h1{{font-size:20px;margin:0 0 4px;font-weight:600}}
-.sub{{color:#8a94ac;font-size:13px;margin-bottom:18px}}
-.wave{{height:3px;border-radius:2px;background:linear-gradient(90deg,var(--c),var(--v));margin:10px 0 18px;width:72px}}
-textarea{{width:100%;min-height:140px;border-radius:14px;border:1px solid #2a3150;background:#0b0e1a;color:#eef2ff;
+.sub{{color:#8e8e93;font-size:13px;margin-bottom:18px}}
+.wave{{height:2px;border-radius:1px;background:linear-gradient(90deg,#f5f5f7,#f5f5f700);margin:10px 0 18px;width:96px}}
+textarea{{width:100%;min-height:140px;border-radius:14px;border:1px solid #2e2e32;background:#0c0c0d;color:#f5f5f7;
 padding:12px;font:15px ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}}
-textarea:focus{{outline:none;border-color:var(--c);box-shadow:0 0 0 3px #40e8ff22}}
+textarea:focus{{outline:none;border-color:#8e8e93;box-shadow:0 0 0 3px #ffffff14}}
 .row{{display:flex;gap:10px;align-items:center;margin:12px 0 26px;flex-wrap:wrap}}
 button{{border:0;border-radius:12px;padding:12px 20px;font-weight:600;font-size:15px;cursor:pointer;
-background:linear-gradient(90deg,var(--c),var(--v));color:#060814}}
-button.ghost{{background:#151a2e;color:#cfd6ff;border:1px solid #2a3150}}
-label{{color:#aab3c8;font-size:14px}}
-pre{{white-space:pre-wrap;word-break:break-all;background:#0b0e1a;border:1px solid #1f2540;border-radius:14px;
-padding:12px;font:12px ui-monospace,Menlo,monospace;color:#c9d2ec;max-height:40vh;overflow:auto}}
-.ok{{color:#54e8a8;font-size:14px}}
-a.lnk{{display:block;margin:8px 0;padding:12px 14px;border-radius:12px;background:#0b0e1a;border:1px solid #2a3150;
+background:#f2f2f4;color:#060607}}
+button.ghost{{background:#1c1c1f;color:#e5e5ea;border:1px solid #2e2e32}}
+label{{color:#a4a4aa;font-size:14px}}
+pre{{white-space:pre-wrap;word-break:break-all;background:#0c0c0d;border:1px solid #232326;border-radius:14px;
+padding:12px;font:12px ui-monospace,Menlo,monospace;color:#d1d1d6;max-height:40vh;overflow:auto}}
+.ok{{color:#66d68c;font-size:14px}}
+a.lnk{{display:block;margin:8px 0;padding:12px 14px;border-radius:12px;background:#0c0c0d;border:1px solid #2e2e32;
 color:var(--c);text-decoration:none;word-break:break-all;font-size:14px}}
 </style></head><body>
 <h1>{title}</h1><div class="sub">CardputerZero · WAVE OS</div><div class="wave"></div>

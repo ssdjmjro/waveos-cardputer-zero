@@ -7,7 +7,7 @@ dpkg-divert so removing the package restores the stock look).
 import os, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 APPLAUNCH_BASE = "0.6.111"     # the APPLaunch release launcher/ builds the WAVE home screen from
 STAGE = os.path.join(ROOT, "build", "pkg")
 OUTDIR = os.path.join(ROOT, "dist")
@@ -15,7 +15,9 @@ OUTDIR = os.path.join(ROOT, "dist")
 APPS = [
     # id, Name, icon glyph, Comment
     ("terminal", "Terminal", "Shell with tabs, small fonts, link QR and phone paste"),
+    ("files", "Files", "Browse, view, copy, move, rename and delete files; USB drives"),
     ("ssh", "SSH", "Saved hosts, keys and this device's SSH"),
+    ("python", "Python IDE", "Write and run Python: editor with highlighting, shell, pip"),
     ("ir", "IR", "Universal remote, TV off, learn, sniff, library, macros"),
     ("claude", "Claude Code", "Claude Code coding agent"),
     ("gemini", "Gemini", "Gemini CLI coding agent"),
@@ -52,6 +54,15 @@ restart_launchers() {    # APPLaunch is a systemd user service: restart it for l
   for uid in $(ls /run/user 2>/dev/null); do
     u=$(id -nu "$uid" 2>/dev/null) || continue
     systemctl --user -M "$u@" daemon-reload >/dev/null 2>&1 || true
+    # installed from an app the launcher started (WAVE Terminal, wave-update): restarting the
+    # launcher now would kill this very install, so the app restarts it when it closes
+    if [ -n "$WAVEOS_DEFER_RESTART" ] || grep -q "user@$uid\.service/.*APPLaunch\.service" /proc/$$/cgroup 2>/dev/null; then
+      if [ -d "/run/user/$uid" ]; then
+        : > "/run/user/$uid/waveos-relaunch" && chown "$uid" "/run/user/$uid/waveos-relaunch" || true
+        echo "waveos-zero: the new home screen starts when you close this app"
+      fi
+      continue
+    fi
     systemctl --user -M "$u@" try-restart APPLaunch.service >/dev/null 2>&1 || true
   done
 }
@@ -149,6 +160,14 @@ if [ "$1" = configure ]; then
     fi
   fi
 fi
+# Wi-Fi country: follow the time zone (M5's image sets AE, United Arab Emirates, on every
+# device) until the owner picks one with "wave-wifi country XX"; again at every boot
+if [ "$1" = configure ]; then
+  systemctl enable waveos-wifi-country.service >/dev/null 2>&1 || true
+  if [ -d /run/systemd/system ] && ! ischroot 2>/dev/null; then
+    /usr/bin/wave-wifi auto-country || true
+  fi
+fi
 if [ "$1" = configure ]; then
   restart_launchers
 fi
@@ -167,6 +186,7 @@ fi
 if [ "$1" = remove ] || [ "$1" = purge ]; then
   find /usr/lib/waveos -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
   systemctl disable --now waveos-password-guard.path waveos-password-guard.service >/dev/null 2>&1 || true
+  systemctl disable waveos-wifi-country.service >/dev/null 2>&1 || true
   rm -f /run/waveos/default-password
   if [ -e /etc/ssh/sshd_config.d/01-waveos-default-password.conf ]; then
     rm -f /etc/ssh/sshd_config.d/01-waveos-default-password.conf
@@ -195,6 +215,8 @@ disable ssh.socket
 # SSH takes keys only while an account has a default or easy-to-guess password
 enable waveos-password-guard.service
 enable waveos-password-guard.path
+# Wi-Fi country from the time zone (M5's image sets AE on every device) until one is picked
+enable waveos-wifi-country.service
 # Remote desktop and other network servers. Stock never enables these in /etc, but its first
 # boot does (Debian's presets enable every unit that is not listed): two VNC servers that take
 # any account's password, "pi"/"raspberry" too during setup, and stay on after SSH NO; scanner
@@ -238,8 +260,9 @@ def main():
     copytree(os.path.join(ROOT, "src/wavekit"), os.path.join(lib, "wavekit"))
     copytree(os.path.join(ROOT, "src/waveapps"), os.path.join(lib, "waveapps"))
     os.makedirs(os.path.join(STAGE, "usr/bin"))
-    shutil.copy(os.path.join(ROOT, "bin/wave-app"), os.path.join(STAGE, "usr/bin/wave-app"))
-    os.chmod(os.path.join(STAGE, "usr/bin/wave-app"), 0o755)
+    for tool in ("wave-app", "wave-update", "wave-wifi"):
+        shutil.copy(os.path.join(ROOT, "bin", tool), os.path.join(STAGE, "usr/bin", tool))
+        os.chmod(os.path.join(STAGE, "usr/bin", tool), 0o755)
     for short in ("wave-ir",):
         p = os.path.join(STAGE, "usr/bin", short)
         with open(p, "w") as f:
@@ -275,6 +298,9 @@ def main():
         with open(os.path.join(apps_dir, f"waveos-{app_id}.desktop"), "w") as f:
             f.write(DESKTOP.format(id=app_id, name=LABEL.get(app_id, name), comment=comment))
         shutil.copy(os.path.join(share, "icons", f"{app_id}.png"), os.path.join(img_dir, f"waveos-{app_id}.png"))
+    shutil.copy(os.path.join(share, "icons", "m5stack.png"), os.path.join(img_dir, "waveos-m5stack.png"))
+    # the home list's wallpaper (the wave), where the launcher reads its images
+    shutil.copy(os.path.join(share, "bg", "home.png"), os.path.join(img_dir, "waveos-home.png"))
 
     launcher = os.path.join(ROOT, "build/launcher/M5CardputerZero-APPLaunch")
     if not os.path.exists(launcher):
@@ -291,7 +317,7 @@ def main():
     shutil.copy(os.path.join(ROOT, "src/system/ssh-default-password.txt"), share)
     units = os.path.join(STAGE, "usr/lib/systemd/system")
     os.makedirs(units)
-    for unit in ("waveos-password-guard.service", "waveos-password-guard.path"):
+    for unit in ("waveos-password-guard.service", "waveos-password-guard.path", "waveos-wifi-country.service"):
         shutil.copy(os.path.join(ROOT, "src/system", unit), units)
     os.makedirs(os.path.join(units, "userconfig.service.d"))
     shutil.copy(os.path.join(ROOT, "src/system/userconfig-waveos.conf"),

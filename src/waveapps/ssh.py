@@ -466,7 +466,7 @@ class DeviceSsh(ui.Screen):
         c.text((14, y), "From your computer:", "regular", 11, T.DIM)
         y += 16
         cmd = f"ssh {self.user}@{self.ip}" if self.ip else "No network connection"
-        c.gradient_outline((10, y, ui.W - 10, y + 26), 5, 1, (10, 12, 22))
+        c.tile((10, y, ui.W - 10, y + 26), 6, (10, 10, 11), (210, 210, 214))
         c.text((20, y + 13), cmd, "mono", 12, T.TEXT, "lm")
         y += 36
         if self.weak:

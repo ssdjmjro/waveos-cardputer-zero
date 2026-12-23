@@ -1,7 +1,21 @@
 #!/usr/bin/python3
 """Start a WAVE app: wave-app <name> (terminal, ssh, ir, claude, gemini)."""
-import importlib, os, sys
+import importlib, os, subprocess, sys
 sys.path.insert(0, os.environ.get("WAVE_LIB", "/usr/lib/waveos"))
 name = (sys.argv[1] if len(sys.argv) > 1 else "terminal").replace("-", "_")
 sys.argv = [sys.argv[0]] + sys.argv[2:]
-importlib.import_module("waveapps." + name).main()
+import wavekit.theme
+wavekit.theme.set_accent(name)
+try:
+    importlib.import_module("waveapps." + name).main()
+finally:
+    # WAVE OS was updated from inside this app (e.g. in Terminal): the package left the
+    # home screen running so the update was not cut off; restart it now that the app is done
+    mark = f"/run/user/{os.getuid()}/waveos-relaunch"
+    if os.path.exists(mark):
+        try:
+            os.remove(mark)
+            subprocess.Popen(["systemctl", "--user", "--no-block", "restart", "APPLaunch.service"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass

@@ -33,6 +33,44 @@ def _fade_mask(w, h, top=False):
     return m.resize((w, h))
 
 
+@__import__("functools").lru_cache(8)
+def _rule(w, color=(255, 255, 255)):
+    return Image.new("RGB", (w, 1), color)
+
+
+@__import__("functools").lru_cache(8)
+def _rule_mask(w, strong=False):
+    m = Image.new("L", (w, 1))
+    for x in range(w):
+        m.putpixel((x, 0), int((200 if strong else 70) * (1 - x / w) ** 1.5) + 8)
+    return m
+
+
+def draw_status(img, x_right, y, small=False):
+    """Battery and clock, right-aligned at x_right with their tops at y: "87%", a drawn battery
+    (white; green while charging, amber at 20 %, red at 10 %), then the time. -> left edge x."""
+    d = ImageDraw.Draw(img)
+    t = time.strftime("%H:%M")
+    ts, ps = (9, 9) if small else (11, 10)
+    ft, fp = T.font("semibold", ts), T.font("medium", ps)
+    x = x_right - T.text_w(ft, t)
+    Canvas(img).text((x, y), t, "semibold", ts, T.TEXT)
+    cap, chg = sysinfo.battery()
+    if cap is None:
+        return x
+    bw, bh = (14, 7) if small else (17, 8)
+    bx, by = x - (6 if small else 8) - bw, y + (2 if small else 3)
+    d.rounded_rectangle([bx, by, bx + bw - 1, by + bh - 1], 2, outline=(150, 150, 156), width=1)
+    d.rectangle([bx + bw, by + 2, bx + bw, by + bh - 3], fill=(150, 150, 156))
+    fill = T.GREEN if chg else T.RED if cap <= 10 else T.AMBER if cap <= 20 else T.TEXT
+    lw = max(1, round((bw - 4) * max(0, min(100, cap)) / 100))
+    d.rectangle([bx + 2, by + 2, bx + 1 + lw, by + bh - 3], fill=fill)
+    pct = f"{cap}%"
+    px = bx - 4 - T.text_w(fp, pct)
+    Canvas(img).text((px, y + (0 if small else 1)), pct, "medium", ps, T.DIM)
+    return px
+
+
 class Canvas:
     def __init__(self, img):
         self.img = img
@@ -52,14 +90,14 @@ class Canvas:
     def rect(self, box, r=0, fill=None, outline=None, width=1):
         self.d.rounded_rectangle(box, r, fill=fill, outline=outline, width=width)
 
-    def icon(self, name, x, y, px=16, color=None, gradient=True, glow=False):
+    def icon(self, name, x, y, px=16, color=None, gradient=False, glow=False):
+        """A line glyph: white by default (the monochrome look has no glows; `glow` is
+        accepted for older callers)."""
         m = glyph_mask(name, px)
-        if glow:
-            T.glow(self.img, m, x, y, T.CYAN, 3, 0.55)
-        if color:
-            self.img.paste(_solid(m.width, m.height, tuple(color)), (x, y), m)
-        elif gradient:
+        if gradient and not color:
             T.paste_gradient_mask(self.img, m, x, y)
+        else:
+            self.img.paste(_solid(m.width, m.height, tuple(color or T.TEXT)), (x, y), m)
 
     def gradient_rect(self, box, r=6, c0=T.CYAN, c1=T.VIOLET):
         x0, y0, x1, y1 = [int(v) for v in box]
@@ -87,12 +125,14 @@ class Canvas:
         img.paste(_solid(W, HEADER, (0, 0, 0)), (0, 0), _alpha(W, HEADER, 150))
         x = 7
         if icon:
-            self.icon(icon, x, 4, 14)
+            self.icon(icon, x, 4, 14, color=T.ACCENT)
             x += 19
-        self.text((x, 4), title, "medium", 13)
-        bits = right if right is not None else sysinfo.status_text()
-        self.text((W - 7, 5), bits, "regular", 11, T.DIM, "ra")
-        img.paste(T.hgradient(W, 1, T.CYAN, T.VIOLET), (0, HEADER - 1), _alpha(W, 1, 110))
+        self.text((x, 4), title, "semibold", 13)
+        if right is not None:
+            self.text((W - 7, 5), right, "medium", 11, T.DIM, "ra")
+        else:
+            draw_status(img, W - 8, 5)
+        img.paste(_rule(W, tuple(T.ACCENT)), (0, HEADER - 1), _rule_mask(W, T.ACCENT != T.TEXT))
 
     def footer(self, hints):
         y = H - FOOTER
@@ -102,7 +142,7 @@ class Canvas:
             f = T.font("medium", 9)
             kw = T.text_w(f, key) + 6
             self.rect((x, y + 2, x + kw, y + 12), 3, fill=T.PANEL2)
-            self.text((x + 3, y + 2), key, "medium", 9, T.CYAN)
+            self.text((x + 3, y + 2), key, "semibold", 9, T.TEXT)
             x += kw + 3
             self.text((x, y + 2), label, "regular", 9, T.DIM)
             x += T.text_w(T.font("regular", 9), label) + 9
@@ -274,8 +314,8 @@ class App:
             tw = min(T.text_w(f, self.toast_msg) + 24, W - 20)
             x0 = (W - tw) // 2
             y0 = H - FOOTER - 30
-            c.gradient_outline((x0, y0, x0 + tw, y0 + 22), 6, 1, (12, 14, 24))
-            c.text((W // 2, y0 + 11), T.ellipsize(f, self.toast_msg, tw - 16), "medium", 11, T.TEXT, "mm")
+            c.img.paste(_solid(tw, 22, T.SEL), (x0, y0), T.rrect_mask(tw, 22, 11))
+            c.text((W // 2, y0 + 11), T.ellipsize(f, self.toast_msg, tw - 16), "semibold", 11, T.SEL_TEXT, "mm")
         elif self.toast_msg:
             self.toast_msg = None
         self.disp.present(img)
@@ -318,7 +358,9 @@ class App:
                                 self.stack[-1].on_key(k)
                                 self.dirty = True
                         if getattr(self.kb, "items", None) == [] and os.environ.get("WAVE_PNG"):
-                            self.render(); self.running = False
+                            if self.stack:         # the script may have closed the last screen
+                                self.render()
+                            self.running = False
                     elif fd == self._wake_r:
                         try:
                             os.read(self._wake_r, 4096)
@@ -413,6 +455,31 @@ class Menu(Screen):
         p = min(1.0, (now - t0) / self.GLIDE)
         return fr + (to - fr) * (1 - (1 - p) ** 3), p < 1.0
 
+    def _draw_row(self, c, i, y, on):
+        """One row at screen y; `on` = black ink for the white selection pill."""
+        it = self.items[i]
+        tx = 16
+        if it.icon:                                   # icon on a rounded-square tile
+            ty = y + (self.row_h - 3 - 22) // 2
+            c.tile((14, ty, 36, ty + 22), 6, (20, 20, 22), (44, 44, 48))   # the same on the pill
+            c.icon(it.icon, 17, ty + 3, 16, color=T.ACCENT)
+            tx = 44
+        right_w = 0
+        if it.right:
+            f = T.font("medium", 10)
+            right_w = T.text_w(f, it.right) + 10
+            c.text((W - 18, y + (self.row_h - 3) // 2), it.right, "medium", 10,
+                   T.SEL_DIM if on else T.FAINT, "rm")
+        maxw = W - 24 - tx - right_w
+        col = T.SEL_TEXT if on else (206, 206, 212)
+        if it.sub:
+            c.text((tx, y + 3), T.ellipsize(T.font("semibold", 12), it.label, maxw), "semibold", 12, col)
+            c.text((tx, y + 16), T.ellipsize(T.font("regular", 9), it.sub, maxw), "regular", 9,
+                   T.SEL_DIM if on else T.DIM)
+        else:
+            c.text((tx, y + (self.row_h - 3) // 2), T.ellipsize(T.font("semibold", 12), it.label, maxw),
+                   "semibold", 12, col, "lm")
+
     def draw(self, c):
         import math
         c.background()
@@ -435,40 +502,22 @@ class Menu(Screen):
 
         if not self.items:
             c.text((W // 2, (H + HEADER - FOOTER) // 2), self.empty, "regular", 12, T.DIM, "mm")
-        else:
-            hy = int(round(body_top + self._hl - self._scroll))
-            c.gradient_outline((6, hy, W - 10, hy + self.row_h - 3), 5, 1, (18, 22, 38))
-            c.gradient_rect((9, hy + 7, 11, hy + self.row_h - 10), 1)       # accent bar
         first = max(0, int(self._scroll // self.row_h))
         last = min(n, int(math.ceil((self._scroll + (body_bot - body_top)) / self.row_h)) + 1)
-        for i in range(first, last):
-            it = self.items[i]
-            sel = i == self.sel
-            y = int(round(body_top + i * self.row_h - self._scroll))
-            tx = 16
-            if it.icon:                                   # icon on a rounded-square tile
-                ty = y + (self.row_h - 3 - 22) // 2
-                if sel:
-                    c.gradient_outline((14, ty, 36, ty + 22), 5, 1, (20, 52, 74))
-                    c.icon(it.icon, 17, ty + 3, 16, glow=True)
-                else:
-                    c.tile((14, ty, 36, ty + 22), 5, (22, 27, 42), (44, 50, 70))
-                    c.icon(it.icon, 17, ty + 3, 16, color=T.DIM)
-                tx = 44
-            right_w = 0
-            if it.right:
-                f = T.font("regular", 10)
-                right_w = T.text_w(f, it.right) + 10
-                c.text((W - 18, y + (self.row_h - 3) // 2), it.right, "regular", 10,
-                       T.CYAN if sel else T.FAINT, "rm")
-            maxw = W - 24 - tx - right_w
-            col = T.TEXT if sel else (196, 204, 224)
-            if it.sub:
-                c.text((tx, y + 3), T.ellipsize(T.font("medium", 12), it.label, maxw), "medium", 12, col)
-                c.text((tx, y + 16), T.ellipsize(T.font("regular", 9), it.sub, maxw), "regular", 9, T.DIM)
-            else:
-                c.text((tx, y + (self.row_h - 3) // 2), T.ellipsize(T.font("medium", 12), it.label, maxw),
-                       "medium", 12, col, "lm")
+        for i in range(first, last):                      # every row in light ink
+            self._draw_row(c, i, int(round(body_top + i * self.row_h - self._scroll)), False)
+        if self.items:
+            # the selection: a white pill; the rows under it are drawn again in black ink and
+            # shown through the pill's shape, so the inversion follows the pill as it glides
+            hy = int(round(body_top + self._hl - self._scroll))
+            pw, ph = W - 16, self.row_h - 3
+            spot = Image.new("RGB", (W, H), T.SEL)
+            sc = Canvas(spot)
+            for i in range(first, last):
+                y = int(round(body_top + i * self.row_h - self._scroll))
+                if y + self.row_h > hy and y < hy + ph:
+                    self._draw_row(sc, i, y, True)
+            c.img.paste(spot.crop((6, hy, 6 + pw, hy + ph)), (6, hy), T.rrect_mask(pw, ph, 7))
 
         # clip: rows that slid under the chrome are covered by fresh background, and
         # the list fades out softly at its edges instead of cutting rows in half
@@ -486,8 +535,8 @@ class Menu(Screen):
             th = max(12, track * rows // n)
             span = max(1, (n - rows) * self.row_h)
             ty = body_top + int((track - th) * min(1.0, self._scroll / span))
-            c.rect((W - 5, body_top, W - 3, body_top + track), 1, fill=T.PANEL2)
-            c.gradient_rect((W - 5, ty, W - 3, ty + th), 1)
+            c.rect((W - 5, body_top, W - 3, body_top + track), 1, fill=(24, 24, 26))
+            c.rect((W - 5, ty, W - 3, ty + th), 1, fill=(150, 150, 156))
         c.footer(self.hints)
 
 
@@ -563,7 +612,7 @@ class TextInput(Screen):
         c.header(self.title, self.icon)
         c.text((12, HEADER + 10), self.prompt, "medium", 12, T.TEXT)
         box = (10, HEADER + 30, W - 10, HEADER + 58)
-        c.gradient_outline(box, 5, 1, (10, 12, 22))
+        c.tile(box, 6, (10, 10, 11), (210, 210, 214))
         f = T.font("mono", 13)
         shown = ("•" * len(self.value)) if self.password else self.value
         cw = T.text_w(f, "M")
@@ -573,7 +622,7 @@ class TextInput(Screen):
         c.d.text((20, HEADER + 37), vis, font=f, fill=T.TEXT)
         if int(time.time() * 2) % 2 == 0:
             cx = 20 + T.text_w(f, shown[start:self.cur])
-            c.rect((cx, HEADER + 36, cx + 1, HEADER + 53), 0, fill=T.CYAN)
+            c.rect((cx, HEADER + 36, cx + 1, HEADER + 53), 0, fill=T.ACCENT)
         if self.help:
             c.wrap((12, HEADER + 66), self.help, W - 24, "regular", 10, T.DIM, 13, 4)
         c.footer(self.hints)
@@ -594,7 +643,7 @@ class Confirm(Screen):
     def __init__(self, title, message, on_yes, yes="OK", no="Cancel", icon="question", danger=False):
         super().__init__()
         self.title, self.message, self.on_yes, self.yes, self.no = title, message, on_yes, yes, no
-        self.icon, self.danger, self.sel = icon, danger, 0
+        self.icon, self.danger, self.sel = icon, danger, 1 if danger else 0   # risky: Cancel first
 
     def on_key(self, k):
         if k.is_("left", "right", "tab"):
@@ -620,12 +669,13 @@ class Confirm(Screen):
             box = (x0, y, x0 + 104, y + 26)
             if i == self.sel:
                 if self.danger and i == 0:
-                    c.rect(box, 9, fill=(120, 30, 50), outline=T.RED)
+                    c.tile(box, 9, (96, 26, 24), T.RED)
                 else:
-                    c.gradient_rect(box, 9)
-                c.text(((box[0] + box[2]) // 2, y + 13), label, "bold", 12, (8, 10, 18) if not (self.danger and i == 0) else T.TEXT, "mm")
+                    c.tile(box, 9, T.SEL, T.SEL)
+                c.text(((box[0] + box[2]) // 2, y + 13), label, "semibold", 12,
+                       T.SEL_TEXT if not (self.danger and i == 0) else T.TEXT, "mm")
             else:
-                c.rect(box, 9, fill=T.PANEL, outline=T.LINE)
+                c.tile(box, 9, T.PANEL, T.LINE)
                 c.text(((box[0] + box[2]) // 2, y + 13), label, "medium", 12, T.DIM, "mm")
 
 
@@ -649,6 +699,7 @@ class Message(Screen):
 
     def draw(self, c):
         c.background()
+        c.img.paste(_solid(W, H, (0, 0, 0)), (0, 0), _alpha(W, H, 150))   # text page: faint wave
         c.header(self.title, self.icon)
         lines = self.message.split("\n")[self.scroll:]
         c.wrap((12, HEADER + 8), "\n".join(lines), W - 24, "mono" if self.mono else "regular",
@@ -761,8 +812,8 @@ class Busy(Screen):
             for i in range(3):
                 a = 0.35 + 0.65 * abs(((t * 2 + i * 0.33) % 2) - 1)
                 c.rect((W - 46 + i * 10, HEADER + 9, W - 40 + i * 10, HEADER + 15), 3,
-                       fill=T.lerp(T.PANEL2, T.CYAN, a))
-            status, col = f"Working… {int(t)}s", T.CYAN
+                       fill=T.lerp(T.PANEL2, T.ACCENT, a))
+            status, col = f"Working… {int(t)}s", T.ACCENT
         elif self.rc == 0:
             status, col = "Done", T.GREEN
         else:

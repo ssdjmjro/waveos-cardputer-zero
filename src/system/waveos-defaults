@@ -1,10 +1,21 @@
 #!/usr/bin/python3
-"""WAVE's launcher defaults, applied once per user: hide the built-in SSH app (WAVE's
-"SSH Hosts" replaces it). Later changes made in Settings are kept.
+"""WAVE's launcher defaults, applied once per user (each step once, by version): hide M5's
+file manager (WAVE's "Files" replaces it). M5's own SSH app is shown again (WAVE 1.0-1.4 hid
+it; since 1.5 it lives in the home screen's M5Stack folder, next to M5's other apps). Later
+changes made in Settings are kept.
 As root: every user with a home. As a user (APPLaunch ExecStartPre): just that user."""
 import json, os, pwd
 
 MARK = "waveos_defaults"
+LEVEL = 3
+
+
+def desktop_key(filename):
+    """APPLaunch's settings key for a .desktop app (desktop_app_loader.cpp)."""
+    h = 2166136261
+    for ch in filename.encode():
+        h = ((h ^ ch) * 16777619) & 0xFFFFFFFF
+    return "app_desktop_" + "".join(c if c.isalnum() else "_" for c in filename) + f"_{h:08x}"
 
 
 def apply(pw):
@@ -14,10 +25,16 @@ def apply(pw):
         cfg = json.load(open(p)) if os.path.exists(p) else {}
     except (OSError, ValueError):
         return
-    if not isinstance(cfg, dict) or cfg.get(MARK):
+    if not isinstance(cfg, dict):
         return
-    cfg.setdefault("app_SSH", 0)
-    cfg[MARK] = 1
+    level = cfg.get(MARK) if isinstance(cfg.get(MARK), int) else 0
+    if level >= LEVEL:
+        return
+    if level < 2:
+        cfg.setdefault(desktop_key("files.desktop"), 0)
+    if level < 3 and cfg.get("app_SSH") == 0:      # hidden by an older WAVE default
+        cfg["app_SSH"] = 1
+    cfg[MARK] = LEVEL
     os.makedirs(d, exist_ok=True)
     with open(p + ".tmp", "w") as f:
         json.dump(cfg, f, indent=1)
