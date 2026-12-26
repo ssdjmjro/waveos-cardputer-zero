@@ -11,7 +11,7 @@
 import os, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 APPLAUNCH_BASE = "0.6.111"     # the APPLaunch release launcher/ builds the WAVE home screen from
 STAGE = os.path.join(ROOT, "build", "pkg")              # wave
 STAGE_FW = os.path.join(ROOT, "build", "pkg-fw")        # waveos-zero

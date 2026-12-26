@@ -123,27 +123,45 @@ def version_cmp(a, b):
     return _cmp_part(ua, ub) or _cmp_part(ra, rb)
 
 
+_inst_cache = (None, {})
+
+
 def installed_packages():
-    """{package: version} from dpkg's database, without running dpkg 460 times"""
-    out, pkg, ver, ok = {}, None, None, False
+    """{package: version} from dpkg's database, without running dpkg 460 times. Read stanza by
+    stanza (a few string searches each, not a test per line: the file is ~4 MB on the desktop
+    image) and kept until dpkg changes it."""
+    global _inst_cache
+    try:
+        st = os.stat(DPKG_STATUS)
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _inst_cache[0] == key:
+        return dict(_inst_cache[1])
+    out = {}
     try:
         with open(DPKG_STATUS, errors="replace") as f:
-            for line in f:
-                if line.startswith("Package: "):
-                    pkg, ver, ok = line[9:].strip(), None, False
-                elif line.startswith("Status: "):
-                    ok = line.split()[-1] == "installed"
-                elif line.startswith("Version: "):
-                    ver = line[9:].strip()
-                elif line == "\n" and pkg:
-                    if ok and ver:
-                        out[pkg] = ver
-                    pkg = None
-        if pkg and ok and ver:
-            out[pkg] = ver
+            data = f.read()
     except OSError:
-        pass
-    return out
+        return {}
+    for st_ in data.split("\n\n"):
+        st_ = st_.lstrip("\n")
+        i = st_.find("Status: ")
+        if i < 0:
+            continue
+        end = st_.find("\n", i)
+        if not st_.startswith(" installed", (end if end >= 0 else len(st_)) - 10):
+            continue
+        if not st_.startswith("Package: "):
+            continue
+        pkg = st_[9:st_.find("\n")].strip()
+        j = st_.find("\nVersion: ")
+        if j < 0:
+            continue
+        k = st_.find("\n", j + 1)
+        out[pkg] = st_[j + 10:k if k >= 0 else None].strip()
+    _inst_cache = (key, out)
+    return dict(out)
 
 
 # ------------------------------------------------------------------ catalogue
@@ -203,11 +221,39 @@ FIELDS = [f for f in App.__slots__ if f not in ("installed", "state")]
 FAST = os.path.expanduser("~/.cache/waveos/store-catalogue.marshal")
 
 
+_cat_cache = (None, None, None)          # (key, apps, when): kept by the wave-app helper
+
+
+def catalogue_key():
+    key = []
+    for p in registry_files():
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        key.append((p, st.st_mtime_ns, st.st_size))
+    return key
+
+
+def ready_catalogue():
+    """The catalogue if it is already in memory and current (no reading at all), else None"""
+    key, apps, when = _cat_cache
+    if apps is None or key != catalogue_key():
+        return None
+    inst = installed_packages()
+    for a in apps:
+        a.set_installed(inst.get(a.package) if a.package else None)
+    return list(apps), when
+
+
 def load_catalogue():
-    """The catalogue, from a compact copy when M5's file is unchanged (~10x faster than JSON)"""
+    """The catalogue: from memory, else a compact copy when M5's file is unchanged (~10x
+    faster than its JSON), else the JSON itself"""
+    global _cat_cache
     import marshal
-    files = registry_files()
-    key = [(p, os.stat(p).st_mtime_ns, os.stat(p).st_size) for p in files if os.path.exists(p)]
+    key = catalogue_key()
+    if _cat_cache[1] is not None and _cat_cache[0] == key:
+        return ready_catalogue()
     apps, when = None, None
     try:
         with open(FAST, "rb") as f:
@@ -231,10 +277,60 @@ def load_catalogue():
             os.replace(FAST + ".tmp", FAST)
         except (OSError, ValueError):
             pass
+    _cat_cache = (key, apps, when)
     inst = installed_packages()
     for a in apps:
         a.set_installed(inst.get(a.package) if a.package else None)
-    return apps, when
+    return list(apps), when
+
+
+LIST_PX, DETAIL_PX = 25, 44
+
+
+def helper_preload():
+    """For the wave-app helper (one thread, nothing started): the catalogue, the installed
+    list and every icon already made, in memory, so the Store's first frame is the full list"""
+    try:
+        apps, _ = load_catalogue()
+    except Exception:
+        return
+    load_cached_thumbs(apps)
+
+
+def load_cached_thumbs(apps=None):
+    apps = apps if apps is not None else (_cat_cache[1] or [])
+    for a in apps:
+        if not a.icon:
+            continue
+        key = (a.icon, LIST_PX)
+        if _thumbs.get(key) is not None:
+            continue
+        try:
+            im = Image.open(_thumb_path(a.icon, LIST_PX))
+            im.load()
+            _thumbs[key] = im.convert("RGBA")
+        except (OSError, ValueError):
+            pass
+
+
+def helper_refresh():
+    """After an app ended (the Store may have refreshed the catalogue or installed something):
+    bring what the helper keeps up to date. Cheap when nothing changed (a few stat calls)."""
+    if _cat_cache[1] is not None and _cat_cache[0] == catalogue_key():
+        installed_packages()
+        return False
+    helper_preload()
+    return True
+
+
+def make_all_thumbs():
+    """In the helper's quiet background copy: every icon in both sizes, on disk for next time"""
+    apps, _ = load_catalogue()
+    for a in apps:
+        if a.icon:
+            for px in (LIST_PX, DETAIL_PX):
+                if not os.path.exists(_thumb_path(a.icon, px)):
+                    make_thumb(a.icon, px)
 
 
 def _parse_catalogue():
@@ -388,6 +484,10 @@ class StoreHome(ui.Menu):
             self.filter()
             return
         ui.Menu.on_show(self)
+        ready = ready_catalogue()               # kept by the helper: the list is there at once
+        if ready:
+            self._loaded(*ready)
+            return
         threading.Thread(target=self._load, daemon=True).start()
 
     def _load(self):
@@ -505,7 +605,7 @@ class StoreHome(ui.Menu):
 
     def _draw_row(self, c, i, y, on):
         a = self.items[i].data
-        draw_icon(c, a, 12, y + 2, 25, self.app.wake)
+        draw_icon(c, a, 12, y + 2, LIST_PX, self.app.wake)
         ink = T.SEL_TEXT if on else (214, 214, 220)
         dim = T.SEL_DIM if on else T.DIM
         right = STATE_LABEL.get(a.state) or (human(a.size) if a.size else "")
@@ -676,7 +776,7 @@ class Detail(ui.Screen):
         c.img.paste(Image.new("RGB", (W, H), (0, 0, 0)), (0, 0), Image.new("L", (W, H), 120))
         c.header(a.title, "store", right=a.share or None)
         y = HEADER + 6
-        draw_icon(c, a, 10, y, 44, self.app.wake)
+        draw_icon(c, a, 10, y, DETAIL_PX, self.app.wake)
         x = 62
         c.text((x, y), T.ellipsize(T.font("semibold", 14), a.title, W - x - 10), "semibold", 14)
         meta = " · ".join(p for p in (a.author, f"v{a.version}" if a.version else "", human(a.size)) if p)
@@ -950,7 +1050,7 @@ class Install(ui.Screen):
         a = self.a
         c.background()
         c.header(self.title, "download", right=None)
-        draw_icon(c, a, W // 2 - 22, HEADER + 8, 44, self.app.wake)
+        draw_icon(c, a, W // 2 - 22, HEADER + 8, DETAIL_PX, self.app.wake)
         c.text((W // 2, HEADER + 64), a.title, "semibold", 13, T.TEXT, "mm")
         col = T.RED if self.err and self.done else T.GREEN if self.done else T.DIM
         c.text((W // 2, HEADER + 80), self.phase, "medium", 11, col, "mm")

@@ -131,6 +131,11 @@ def preload():
             importlib.import_module("waveapps." + name)
         except Exception:
             pass
+    try:                                            # the Store's catalogue, installed list and icons
+        from waveapps import store
+        store.helper_preload()
+    except Exception:
+        pass
     # not libcamera: loading it starts threads, and a copy of a process with threads can hang
     import threading
     if threading.active_count() > 1:
@@ -215,12 +220,13 @@ def daemon():
     sel.register(r, selectors.EVENT_READ, "child")
     kids = {}                                        # pid -> connection to its stand-in
     stale = False
-    if os.fork() == 0:                               # meanwhile, quietly: the Store's quick catalogue
+    warm = os.fork()
+    if warm == 0:                                    # meanwhile, quietly: every Store icon made
         try:
             os.nice(15)
             srv.close()
             from waveapps import store
-            store.load_catalogue()
+            store.make_all_thumbs()
         finally:
             os._exit(0)
     while True:
@@ -230,6 +236,7 @@ def daemon():
                     os.read(r, 512)
                 except OSError:
                     pass
+                ended_app = ended_warm = False
                 while True:
                     try:
                         pid, status = os.waitpid(-1, os.WNOHANG)
@@ -237,6 +244,8 @@ def daemon():
                         break
                     if pid == 0:
                         break
+                    ended_warm = ended_warm or pid == warm
+                    ended_app = ended_app or pid in kids
                     conn = kids.pop(pid, None)
                     if conn:
                         code = os.waitstatus_to_exitcode(status)
@@ -245,6 +254,14 @@ def daemon():
                         except OSError:
                             pass
                         conn.close()
+                try:                                 # keep the Store's data current for the next copy
+                    from waveapps import store
+                    if ended_app:
+                        store.helper_refresh()
+                    if ended_warm:
+                        store.load_cached_thumbs()
+                except Exception:
+                    pass
                 continue
             try:
                 conn, _ = srv.accept()

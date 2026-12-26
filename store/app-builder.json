@@ -1,6 +1,6 @@
 {
   "package_name": "wave",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "app_name": "WAVE OS",
   "bin_name": "wave-app",
   "description": "WAVE OS: eight apps and a home screen for the CardputerZero",
