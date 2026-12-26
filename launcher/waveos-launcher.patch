@@ -1052,38 +1052,132 @@ index 5cdc252..83cc4e7 100644
          if (decision.hide_hint) ui_external_esc_hint(0);
          if (decision.send_terminate) {
 diff --git a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c
-index 1451efe..cf35b0f 100644
+index 1451efe..2882bd4 100644
 --- a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c
 +++ b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_freambuffer.c
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,11 @@
  #include <stdlib.h>
  #include <string.h>
  #include <unistd.h>
 +#include <fcntl.h>
 +#include <stdbool.h>
++#include <stdint.h>
++#include <time.h>
++#include <sys/stat.h>
  #include "cp0_lvgl.h"
  #include "../cp0_display_screenshot_contract.hpp"
  #include <pthread.h>
-@@ -46,6 +48,36 @@ static int find_st7789v_fbdev(char *dev_path, size_t buf_size)
+@@ -46,6 +51,135 @@ static int find_st7789v_fbdev(char *dev_path, size_t buf_size)
      return 0;
  }
  
 +/* WAVE OS: the panel's fbdev (DRM mipi-dbi on the device, virtio-gpu in the emulator)
 + * collects mmap writes with deferred I/O and pushes them to the glass only every 50 ms, so
 + * animations stutter however fast LVGL renders. fsync() on the framebuffer flushes the
-+ * pending pages immediately: once per refresh that actually drew something. */
++ * pending pages immediately: once per refresh that actually drew something.
++ *
++ * fsync() returns only when the frame has crossed the SPI link (~15 ms for a full screen
++ * at 60 MHz), so it runs on its own thread: LVGL draws the next frame meanwhile instead of
++ * waiting (drawing, then sending, one after the other, halved the frame rate while
++ * scrolling). A frame finished while one is being sent is sent right after it.
++ *
++ * Timing: while the screen is busy, every 2 s a line goes to ~/.cache/waveos/launcher-perf.txt
++ * (frames drawn, draw and send times), so the device's real numbers can be read later. */
 +static int s_fb_sync_fd = -1;
 +static bool s_fb_dirty = false;
++static pthread_mutex_t s_sync_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_sync_cv = PTHREAD_COND_INITIALIZER;
++static bool s_sync_pending = false;
++
++static struct {
++    uint64_t t_start, window_start;
++    unsigned frames, sends;
++    uint64_t draw_us, draw_max, send_us, send_max;
++    FILE *out;
++    bool tried;
++} s_perf;
++
++static uint64_t now_us(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
++}
++
++static void perf_write_window(uint64_t now)
++{
++    if (!s_perf.out && !s_perf.tried) {
++        s_perf.tried = true;
++        const char *home = getenv("HOME");
++        if (home && *home) {
++            char path[512];
++            snprintf(path, sizeof(path), "%s/.cache/waveos", home);
++            mkdir(path, 0755);
++            snprintf(path, sizeof(path), "%s/.cache/waveos/launcher-perf.txt", home);
++            s_perf.out = fopen(path, "w");
++            if (s_perf.out)
++                fprintf(s_perf.out, "WAVE launcher timing: per 2 s of drawing, frames/s, draw ms (avg/max), send ms (avg/max)\n");
++        }
++    }
++    if (s_perf.out && s_perf.frames) {
++        const double secs = (double)(now - s_perf.window_start) / 1e6;
++        fprintf(s_perf.out, "%6.1f fps  draw %5.1f/%5.1f ms  send %5.1f/%5.1f ms  (%u sent)\n",
++                s_perf.frames / secs, s_perf.draw_us / 1000.0 / s_perf.frames, s_perf.draw_max / 1000.0,
++                s_perf.sends ? s_perf.send_us / 1000.0 / s_perf.sends : 0.0, s_perf.send_max / 1000.0,
++                s_perf.sends);
++        fflush(s_perf.out);
++    }
++    s_perf.window_start = now;
++    s_perf.frames = s_perf.sends = 0;
++    s_perf.draw_us = s_perf.draw_max = s_perf.send_us = s_perf.send_max = 0;
++}
++
++static void *fb_sync_thread(void *arg)
++{
++    (void)arg;
++    for (;;) {
++        pthread_mutex_lock(&s_sync_mu);
++        while (!s_sync_pending)
++            pthread_cond_wait(&s_sync_cv, &s_sync_mu);
++        s_sync_pending = false;
++        pthread_mutex_unlock(&s_sync_mu);
++        const uint64_t t0 = now_us();
++        fsync(s_fb_sync_fd);
++        const uint64_t dt = now_us() - t0;
++        pthread_mutex_lock(&s_sync_mu);
++        s_perf.sends++;
++        s_perf.send_us += dt;
++        if (dt > s_perf.send_max) s_perf.send_max = dt;
++        pthread_mutex_unlock(&s_sync_mu);
++    }
++    return NULL;
++}
 +
 +static void fb_sync_event_cb(lv_event_t *e)
 +{
 +    lv_event_code_t code = lv_event_get_code(e);
-+    if (code == LV_EVENT_FLUSH_FINISH) {
++    if (code == LV_EVENT_REFR_START) {
++        s_perf.t_start = now_us();
++    } else if (code == LV_EVENT_FLUSH_FINISH) {
 +        s_fb_dirty = true;
 +    } else if (code == LV_EVENT_REFR_READY && s_fb_dirty) {
 +        s_fb_dirty = false;
-+        if (s_fb_sync_fd >= 0)
-+            fsync(s_fb_sync_fd);
++        const uint64_t now = now_us();
++        pthread_mutex_lock(&s_sync_mu);
++        s_sync_pending = true;
++        pthread_cond_signal(&s_sync_cv);
++        if (s_perf.window_start == 0 || now - s_perf.window_start > 4000000u) {
++            s_perf.window_start = now;                  /* idle before: a new window */
++            s_perf.frames = s_perf.sends = 0;
++            s_perf.draw_us = s_perf.draw_max = s_perf.send_us = s_perf.send_max = 0;
++        }
++        const uint64_t dt = s_perf.t_start ? now - s_perf.t_start : 0;
++        s_perf.frames++;
++        s_perf.draw_us += dt;
++        if (dt > s_perf.draw_max) s_perf.draw_max = dt;
++        if (now - s_perf.window_start >= 2000000u && s_perf.frames >= 10)
++            perf_write_window(now);
++        pthread_mutex_unlock(&s_sync_mu);
 +    }
 +}
 +
@@ -1094,6 +1188,14 @@ index 1451efe..cf35b0f 100644
 +    s_fb_sync_fd = open(device, O_RDWR | O_CLOEXEC);
 +    if (s_fb_sync_fd < 0)
 +        return;
++    pthread_t th;
++    if (pthread_create(&th, NULL, fb_sync_thread, NULL) != 0) {
++        close(s_fb_sync_fd);
++        s_fb_sync_fd = -1;
++        return;
++    }
++    pthread_detach(th);
++    lv_display_add_event_cb(disp, fb_sync_event_cb, LV_EVENT_REFR_START, NULL);
 +    lv_display_add_event_cb(disp, fb_sync_event_cb, LV_EVENT_FLUSH_FINISH, NULL);
 +    lv_display_add_event_cb(disp, fb_sync_event_cb, LV_EVENT_REFR_READY, NULL);
 +}
@@ -1101,7 +1203,7 @@ index 1451efe..cf35b0f 100644
  void init_freambuffer_disp()
  {
      static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
-@@ -110,6 +142,7 @@ void init_freambuffer_disp()
+@@ -110,6 +244,7 @@ void init_freambuffer_disp()
      setenv("LV_LINUX_FBDEV_DEVICE", device, 1);
      printf("Using framebuffer device: %s\n", device);
      lv_linux_fbdev_set_file(disp, device);
@@ -1134,7 +1236,7 @@ index db9651e..0533a09 100644
  
  int cp0_keyboard_inject(uint32_t key_code, int key_state, uint32_t mods)
 diff --git a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_network.cpp b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_network.cpp
-index 434fd82..61b0126 100644
+index 434fd82..20da68b 100644
 --- a/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_network.cpp
 +++ b/ext_components/cp0_lvgl/src/cp0/cp0_lvgl_network.cpp
 @@ -16,6 +16,7 @@
@@ -1145,7 +1247,16 @@ index 434fd82..61b0126 100644
  #include <atomic>
  #include <cerrno>
  #include <cctype>
-@@ -213,6 +214,34 @@ public:
+@@ -37,6 +38,8 @@
+ #include <arpa/inet.h>
+ #include <ifaddrs.h>
+ #include <net/if.h>
++#include <netinet/in.h>
++#include <unistd.h>
+ 
+ int cp0_network_list(cp0_netif_info_t *entries, int max_entries, int *out_count)
+ {
+@@ -213,6 +216,34 @@ public:
          return count;
      }
  
@@ -1180,7 +1291,7 @@ index 434fd82..61b0126 100644
      int connect(const char *ssid, const char *password, bool hidden = false)
      {
          static std::atomic<unsigned long long> next_attempt{0};
-@@ -273,6 +302,13 @@ public:
+@@ -273,6 +304,13 @@ public:
  
          constexpr const char *kActivationTimeoutSeconds = "20";
          const bool with_password = password && password[0];
@@ -1194,7 +1305,7 @@ index 434fd82..61b0126 100644
          std::string output;
          int command_result = -1;
          auto run_connect = [&](std::vector<std::string> args) {
-@@ -287,8 +323,8 @@ public:
+@@ -287,8 +325,8 @@ public:
              return result;
          };
          if (with_password) {
@@ -1205,7 +1316,7 @@ index 434fd82..61b0126 100644
              if (hidden) args.insert(args.end(), {"hidden", "yes"});
              command_result = run_connect(args);
              if (command_result != 0 && cp0::wifi::is_missing_key_management(output)) {
-@@ -302,15 +338,31 @@ public:
+@@ -302,15 +340,31 @@ public:
                  log("retry", 0, "attempt=2 max_attempts=2");
                  command_result = run_connect(args);
              }
@@ -1241,6 +1352,148 @@ index 434fd82..61b0126 100644
              }
          }
  
+@@ -505,7 +559,7 @@ private:
+             const auto now = std::chrono::steady_clock::now();
+             if (last_refresh == std::chrono::steady_clock::time_point{} || status_visible() ||
+                 now - last_refresh >= kHiddenPollInterval) {
+-                update_status_cache();
++                poll_status_cache();
+                 last_refresh = std::chrono::steady_clock::now();
+             }
+             std::unique_lock<std::mutex> lock(wake_mutex_);
+@@ -514,10 +568,131 @@ private:
+         }
+     }
+ 
++    // WAVE OS: the kernel already knows whether Wi-Fi is up, its signal and the address
++    // (/sys/class/net, /proc/net/wireless, getifaddrs: microseconds, no process). nmcli,
++    // three programs per refresh (~0.5 s of CPU on the device: a hitch when it lands in an
++    // animation), now runs only when that state changes, or once a minute for the name.
++    struct KernelNet {
++        std::string signature;     // interfaces and their states: changes mean "ask nmcli"
++        std::string wifi_iface;
++        bool wifi_up = false, ethernet_up = false;
++        int level_dbm = 0;
++        std::string ip;
++    };
++
++    static std::string read_line(const std::string &path)
++    {
++        char buf[64] = {0};
++        FILE *fp = std::fopen(path.c_str(), "r");
++        if (!fp) return {};
++        if (!std::fgets(buf, sizeof(buf), fp)) buf[0] = 0;
++        std::fclose(fp);
++        std::string v(buf);
++        while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
++        return v;
++    }
++
++    static KernelNet read_kernel_net()
++    {
++        KernelNet k;
++        struct if_nameindex *names = if_nameindex();
++        for (struct if_nameindex *n = names; n && n->if_name; ++n) {
++            const std::string name = n->if_name;
++            if (name == "lo") continue;
++            const std::string base = "/sys/class/net/" + name;
++            const std::string state = read_line(base + "/operstate");
++            const bool wireless = access((base + "/wireless").c_str(), F_OK) == 0 ||
++                                  access((base + "/phy80211").c_str(), F_OK) == 0;
++            k.signature += name + "=" + state + (wireless ? "w;" : ";");
++            if (state != "up") continue;
++            if (wireless) {
++                if (!k.wifi_up) { k.wifi_up = true; k.wifi_iface = name; }
++            } else if (read_line(base + "/type") == "1" && access((base + "/device").c_str(), F_OK) == 0) {
++                k.ethernet_up = true;
++            }
++        }
++        if (names) if_freenameindex(names);
++        if (k.wifi_up) {
++            FILE *fp = std::fopen("/proc/net/wireless", "r");
++            if (fp) {
++                char line[256];
++                while (std::fgets(line, sizeof(line), fp)) {
++                    char iface[32] = {0};
++                    float link = 0, level = 0;
++                    if (std::sscanf(line, " %31[^:]: %*s %f %f", iface, &link, &level) == 3 &&
++                        k.wifi_iface == iface) {
++                        k.level_dbm = (int)level;
++                    }
++                }
++                std::fclose(fp);
++            }
++            struct ifaddrs *ifs = nullptr;
++            if (getifaddrs(&ifs) == 0) {
++                for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
++                    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || k.wifi_iface != i->ifa_name) continue;
++                    char buf[INET_ADDRSTRLEN] = {0};
++                    inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, buf, sizeof(buf));
++                    k.ip = buf;
++                    break;
++                }
++                freeifaddrs(ifs);
++            }
++        }
++        return k;
++    }
++
++    // NetworkManager's own mapping from dBm to the 0-100 strength nmcli shows
++    static int dbm_to_strength(int dbm)
++    {
++        if (dbm >= 0) return dbm > 100 ? 100 : dbm;
++        int v = dbm < -100 ? -100 : (dbm > -40 ? -40 : dbm);
++        v = -(v + 40);
++        return 100 - (100 * v) / 60;
++    }
++
++    std::mutex poll_mutex_;
++    std::string last_signature_;
++    std::chrono::steady_clock::time_point last_full_{};
++    bool have_full_ = false;
++
++    // after a connect, disconnect, forget or radio switch: ask nmcli at once
+     void update_status_cache()
+     {
++        std::lock_guard<std::mutex> plock(poll_mutex_);
++        have_full_ = false;
++        poll_status_locked();
++    }
++
++    // the regular refresh while the status bar can be seen
++    void poll_status_cache()
++    {
++        std::lock_guard<std::mutex> plock(poll_mutex_);
++        poll_status_locked();
++    }
++
++    void poll_status_locked()
++    {
++        const KernelNet k = read_kernel_net();
++        const auto now = std::chrono::steady_clock::now();
++        const bool changed = !have_full_ || k.signature != last_signature_ ||
++                             now - last_full_ >= std::chrono::seconds(60);
+         cp0_wifi_status_t st{};
+-        read_status(st);
++        if (changed) {
++            read_status(st);
++            last_signature_ = k.signature;
++            last_full_ = now;
++            have_full_ = true;
++        } else {
++            std::lock_guard<std::mutex> lock(mutex_);
++            st = cache_;                         // the name (SSID) from the last nmcli
++        }
++        if (!changed || st.connected) {          // fresh signal and address from the kernel
++            if (k.wifi_up) {
++                if (k.level_dbm) st.signal = dbm_to_strength(k.level_dbm);
++                if (!k.ip.empty()) cp0_copy_string(st.ip, sizeof(st.ip), k.ip);
++            }
++            // connected (Wi-Fi) and ethernet stay as nmcli last said: the interfaces did not change
++        }
+         std::lock_guard<std::mutex> lock(mutex_);
+         cache_ = st;
+     }
 diff --git a/ext_components/cp0_lvgl/src/cp0/cp0_network_policy.cpp b/ext_components/cp0_lvgl/src/cp0/cp0_network_policy.cpp
 index 5066492..c3190b1 100644
 --- a/ext_components/cp0_lvgl/src/cp0/cp0_network_policy.cpp
