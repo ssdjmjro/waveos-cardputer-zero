@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs as root inside the build guest: install WAVE OS, Claude Code and Gemini CLI.
+# Runs as root inside the build guest: install WAVE OS (and Claude Code, when asked for).
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive HOME=/root
 touch /root/.provision-start
@@ -28,16 +28,8 @@ else
   step "Claude Code: not bundled (the Claude Code app installs it from Anthropic on first use)"
 fi
 
-step "Node.js LTS (official build: compile cache, so Gemini starts about twice as fast)"
-/usr/lib/waveos/wave-node-install /usr/local
-npm config set update-notifier false --location=global
-npm config set fund false --location=global
-npm config set audit false --location=global
-
-step "Gemini CLI"
-npm install -g --no-fund --no-audit @google/gemini-cli
-npm cache clean --force
-rm -rf /root/.npm
+# Antigravity (Google's agy, ~350 MB) is not put in the image either: the Antigravity app
+# installs it from Google into the user's ~/.local/bin the first time it is opened.
 
 step "versions"
 if [ -x /usr/local/bin/claude ]; then
@@ -45,7 +37,6 @@ if [ -x /usr/local/bin/claude ]; then
 else
   echo "claude installed on first use"
 fi
-echo "gemini $(GEMINI_CLI_NO_RELAUNCH=true timeout 180 gemini --version 2>/dev/null | tail -1)"
-echo "node $(node --version)"
+echo "agy installed on first use"
 apt-get clean
 echo "PROVISION OK"

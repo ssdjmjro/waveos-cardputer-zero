@@ -21,7 +21,7 @@ APPS = [
     ("python", "Python IDE", "Editor with highlighting; run scripts, shell, pip"),
     ("ir", "IR", "Universal remote, TV off, learning, 9,000 remotes"),
     ("claude", "Claude Code", "Anthropic's coding agent, installed on first use"),
-    ("gemini", "Gemini", "Google's Gemini CLI, installed on first use"),
+    ("antigravity", "Antigravity", "Google's Antigravity CLI (agy), installed on first use"),
     ("settings", "Settings", "Wi-Fi, Bluetooth, display, sound, battery, time and more"),
     ("store", "Store", "The M5 App Store, browsed and installed in the WAVE look"),
 ]

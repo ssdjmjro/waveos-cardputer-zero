@@ -125,7 +125,7 @@ def preload():
                 theme.font(kind, size).getmask(sample)       # loads the font's letters
             except Exception:
                 pass
-    for name in ("settings", "store", "terminal", "files", "camera", "ssh", "ir", "claude", "gemini",
+    for name in ("settings", "store", "terminal", "files", "camera", "ssh", "ir", "claude", "antigravity",
                  "python", "wave"):
         try:
             importlib.import_module("waveapps." + name)

@@ -136,10 +136,18 @@ def _(g):
         g.line((cx - dx, cy - dy), (cx + dx, cy + dy))
 
 
-@glyph("gemini")
+@glyph("antigravity")
 def _(g):
-    _sparkle(g, 50, 50, 40)
-    g.erase_circle(50, 50, 0)
+    # an arch rising off the ground (Antigravity's "lift"): steep sides, a round top,
+    # the feet turning outward
+    w = int(g.w * 1.6)
+    pts = []
+    for i in range(49):
+        t = i / 48
+        pts.append((20 + 60 * t, 82 - 60 * math.sin(math.pi * t) ** 0.55))
+    g.line(*pts, w=w)
+    g.line((20, 82), (11, 86), w=w)
+    g.line((80, 82), (89, 86), w=w)
 
 
 @glyph("python")

@@ -37,7 +37,7 @@ ACCENTS = {
     "python": (79, 209, 197),      # teal
     "ir": (255, 156, 72),          # orange
     "claude": (232, 138, 100),     # clay
-    "gemini": (160, 142, 255),     # violet
+    "antigravity": (140, 158, 255),  # periwinkle
     "settings": (200, 200, 208),   # silver
     "store": (255, 96, 128),       # pink
 }

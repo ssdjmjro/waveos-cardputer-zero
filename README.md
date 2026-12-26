@@ -8,7 +8,7 @@ WAVE look, a vertical-list home screen and ten prebuilt apps.
 
 **Look.** Black and white after the line-wave artwork, set in Inter, with a touch of colour:
 every app has its own accent (Terminal green, Files yellow, Camera lime, SSH blue, Python teal, IR orange,
-Claude clay, Gemini violet; other apps get one from a soft palette) for its line icon on a
+Claude clay, Antigravity periwinkle; other apps get one from a soft palette) for its line icon on a
 dark tile, which stays the same when the row is selected, and inside a WAVE app for the
 hairline under its title. The wave
 sits in the middle of the screen behind the home list, the apps and the lock screen. The selection is a white pill with black text: it glides between rows and the
@@ -16,7 +16,7 @@ inverted text follows it pixel by pixel (the rows under the pill are drawn again
 inside it). Store apps' own colourful icons keep their colours.
 
 **Home screen.** A vertical list replaces the carousel: **WAVE OS** (Terminal, Files, Camera, SSH
-Hosts, Python IDE, IR, Claude Code, Gemini, then Settings and Store, then the **M5Stack**
+Hosts, Python IDE, IR, Claude Code, Antigravity, then Settings and Store, then the **M5Stack**
 folder) and **DOWNLOADS** (apps you installed from the Store, in install order). The
 M5Stack folder holds all of M5's own apps (SSH, Python, Camera, Music, LoRa…): Enter opens
 it, ESC goes back. Up/Down
@@ -52,7 +52,7 @@ animate at up to 60 fps instead of 30.
 Already running M5's image? Install **WAVE OS** from the App Store (share code `WAVE`), or
 `sudo apt install ./wave_<version>_arm64.deb`. It adds the WAVE apps and keeps M5's home
 screen; switch to the WAVE home screen (and back) in WAVE **Settings > Software > Home screen**. Claude Code and
-Gemini are installed from their apps. Removing the package restores the stock look and launcher.
+Antigravity are installed from their apps. Removing the package restores the stock look and launcher.
 
 Two packages since 1.7.0:
 
@@ -157,7 +157,7 @@ A WAVE OS release built for that version brings the list home screen back.
 | **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and *This device*: its SSH server on/off, a password change, and its address as a QR code. M5's own SSH app is in the M5Stack folder. |
 | **IR** | **TV Off**: sweeps 700 power codes, most common first. **Universal remote**: TV, audio, projector, streaming, AC, fan and lights, where each button tries every known code; press Enter when it works to save that code. **Learn** any remote (protocol decoded, waveform shown). **Sniffer**: a live log of every IR signal nearby, which you can replay or save. **Library**: 9,000+ remotes from Flipper-IRDB. **Macros**: record button sequences with their timing. Remotes are Flipper Zero `.ir` files in `~/IR`. From SSH: `wave-ir list`, `wave-ir send "Living room TV" power`, `wave-ir macro "Movie night"`, `wave-ir tvoff`, `wave-ir learn`. |
 | **Claude Code** | Claude Code (native arm64 build, installed from Anthropic the first time you open the app) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
-| **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
+| **Antigravity** | Google's Antigravity CLI (`agy`, native arm64, about 350 MB, installed from Google the first time you open the app) in a WAVE terminal. **Sign in with Google** right from the menu: a QR code opens a page on your phone with Google's sign-in link and a box to send the code back, so nothing has to be typed on the device; a `GEMINI_API_KEY` works too. Start in the last folder or a project, update. agy's own background updater is off (the Update item does it), which saves about 57 MB of memory. `wave-app gemini` still opens it. |
 | **Settings** | WAVE's own settings, opening at once with the last known status: Wi-Fi (scan, signal bars, saved networks, hidden networks), Bluetooth, Display (brightness, screen-off time, the full desktop for HDMI/VNC on or off), Sound, Battery, Date & time (automatic time, time zone), Storage (usage, free up space), Users & security (device name, password, SSH), Software (WAVE OS updates, system packages, home screen), About and Power. M5's own Settings stays in the M5Stack folder. |
 | **Store** | The M5 App Store's catalogue in the WAVE look, through M5's own Store backend (same downloads, same installs): categories, Installed and Updates, type to search or enter a 4-letter share code, screenshots, install, update and remove with a progress bar. `wave-app store CODE` opens an app directly. M5's own Store stays in the M5Stack folder. |
 
@@ -169,7 +169,7 @@ removing the package restores the stock look.
 
 ```
 src/wavekit/   toolkit: framebuffer, raw evdev keyboard, theme, glyphs, widgets, terminal, IR, phone link
-src/waveapps/  terminal, files, camera, ssh, python, ir, claude, gemini (aicli.py shared), settings, store, wave (home choice)
+src/waveapps/  terminal, files, camera, ssh, python, ir, claude, antigravity (aicli.py shared), settings, store, wave (home choice)
 src/system/    wave-home (home screen switch), first-run defaults, the launcher drop-in, the Node.js
                installer, the SSH password guard
 theme/         make_theme.py (art/ -> launcher images, wallpapers, icons)
@@ -195,7 +195,7 @@ fw/build_fw.sh                                    # the flashable image
 
 `build_fw.sh` boots the untouched stock image in the emulator (`~/CardputerZero/emu`) with its
 first-boot services masked for those boots only. Boot 1 installs the dependencies, the WAVE
-package, Node.js and Gemini CLI. Boot 2 attaches the stock image read-only and puts every
+package (and Claude Code, for personal images only). Boot 2 attaches the stock image read-only and puts every
 piece of per-device and first-boot state back exactly as stock has it: machine-id, SSH host
 keys, NetworkManager secret, VNC keys, cloud-init, the `pi` home folder. It turns off ADB, the
 fio server and SSH (checking the presets the device's first boot will apply), turns on the
@@ -233,6 +233,6 @@ SIL OFL 1.1, see `theme/fonts/COPYRIGHT-Inter.txt`); the device uses Debian's `f
 launcher binary also contains third-party code under its own licenses (see `LICENSES/` in
 [CardputerZero/launcher](https://github.com/CardputerZero/launcher), including GPL-3.0 `tree.hh`),
 and its complete source is that repository's `launcher-v0.6.111` tag plus
-`launcher/waveos-launcher.patch` and `launcher/waveos-sdk.patch`. The image includes Gemini CLI
-(Google, Apache-2.0) and Node.js (MIT), downloaded from npm and nodejs.org during the build.
-Claude Code (Anthropic, proprietary) is downloaded from Anthropic by the Claude Code app.
+`launcher/waveos-launcher.patch` and `launcher/waveos-sdk.patch`. Claude Code (Anthropic, proprietary) is downloaded from Anthropic by the Claude Code app, and
+the Antigravity CLI (Google, proprietary) from Google by the Antigravity app; neither is in the
+image.

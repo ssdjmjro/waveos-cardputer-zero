@@ -351,6 +351,38 @@ class Session:
             except OSError:
                 pass
 
+    def stop(self, deadline):
+        """End the program and collect it before the app exits. It runs in its own session
+        (pty), outside the app's process group, so the launcher would otherwise be left
+        holding it as a zombie once the app is gone."""
+        if self.exit_code is not None:
+            return
+        try:
+            os.killpg(self.pid, signal.SIGHUP)
+        except OSError:
+            pass
+        while True:
+            try:
+                done, st = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                done, st = self.pid, 0
+            if done:
+                self.exit_code = os.waitstatus_to_exitcode(st) if st else 0
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    os.killpg(self.pid, signal.SIGKILL)
+                    os.waitpid(self.pid, 0)
+                except OSError:
+                    pass
+                self.exit_code = -9
+                break
+            time.sleep(0.02)
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
     @property
     def app_cursor(self):
         return (1 << 5) in self.screen.mode          # DECCKM
@@ -571,6 +603,13 @@ class TermScreen(ui.Screen):
         for s in self.sessions:
             s.kill()
 
+    def end_sessions(self, budget=1.0):
+        """The app is quitting (Esc held, or closed): every program gets SIGHUP and up to
+        `budget` seconds in all, then SIGKILL."""
+        deadline = time.monotonic() + budget
+        for s in self.sessions:
+            s.stop(deadline)
+
     # -- io
     def fds(self):
         return [s.fd for s in self.sessions if s.exit_code is None]
@@ -587,7 +626,7 @@ class TermScreen(ui.Screen):
 
     def _session_ended(self, s):
         if s in self.sessions and self.relaunch_code is not None and s.exit_code == self.relaunch_code:
-            # the program asked to be restarted (Gemini does this after choosing how to sign in)
+            # the program asked to be restarted (e.g. a CLI that restarts itself after choosing how to sign in)
             idx = self.sessions.index(s)
             ns = self.make_session(self.cols, self.rows)
             ns.visible = s.visible

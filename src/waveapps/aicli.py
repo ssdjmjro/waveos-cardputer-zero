@@ -1,4 +1,4 @@
-"""Shared front end for AI coding CLIs (Claude Code, Gemini CLI) on the CardputerZero.
+"""Shared front end for AI coding CLIs (Claude Code, Antigravity) on the CardputerZero.
 
 Start the CLI in a project folder, sign in with the link-as-QR + phone paste helpers,
 optionally store an API key, and install / update the CLI.
@@ -17,7 +17,8 @@ NODE_INSTALL = "/usr/lib/waveos/wave-node-install"
 class CliSpec:
     def __init__(self, key, title, icon, binary, install_cmd, update_cmd, key_env, key_help,
                  env=None, args=(), sign_in_help="", user_bins=(), relaunch_code=None, start_hint="",
-                 needs_trust=None, mark_trusted=None, prepare=None, fast_node=False):
+                 needs_trust=None, mark_trusted=None, prepare=None, fast_node=False,
+                 sign_in_flow=None, login_status=None):
         self.key, self.title, self.icon, self.binary = key, title, icon, binary
         self.install_cmd, self.update_cmd = install_cmd, update_cmd
         self.key_env, self.key_help, self.env, self.args = key_env, key_help, env or {}, list(args)
@@ -25,6 +26,9 @@ class CliSpec:
         self.relaunch_code, self.start_hint = relaunch_code, start_hint
         self.needs_trust, self.mark_trusted, self.prepare = needs_trust, mark_trusted, prepare
         self.fast_node = fast_node
+        # optional: sign_in_flow(home) signs in from WAVE itself (link as QR, code pasted back);
+        # login_status(path, env) -> True / False, checked in the background
+        self.sign_in_flow, self.login_status = sign_in_flow, login_status
 
 
 def load_state(spec):
@@ -104,6 +108,8 @@ class AiHome(ui.Menu):
         self.state = load_state(spec)
         self.ver = None
         self.node = None
+        self.signed_in = None                   # unknown until login_status answers
+        self._checking = False
         super().__init__(spec.title, [], icon=spec.icon)
         self.hints = (("⏎", "Open"), ("Esc", "Exit"))
 
@@ -128,7 +134,16 @@ class AiHome(ui.Menu):
             items.append(ui.MenuItem(f"Start {sp.title}", lambda: self.start(last), "play",
                                      sub=f"in {self.short(last)}"))
             items.append(ui.MenuItem("Open a project…", self.pick_project, "folder", sub="~/projects"))
-            items.append(ui.MenuItem("How to sign in", self.sign_in, "key", sub="Link as QR + paste from phone"))
+            if sp.sign_in_flow:
+                if self.signed_in is None and sp.login_status and not self._checking:
+                    self._check_login(path)
+                if self.signed_in:
+                    items.append(ui.MenuItem("Signed in ✓", self.sign_in, "key", sub="Enter to sign in again"))
+                else:
+                    items.append(ui.MenuItem("Sign in with Google", self.sign_in, "key",
+                                             sub="Scan a QR, paste the code back"))
+            else:
+                items.append(ui.MenuItem("How to sign in", self.sign_in, "key", sub="Link as QR + paste from phone"))
             has_key = bool(self.state.get("api_key"))
             items.append(ui.MenuItem("API key" + (" ✓" if has_key else ""), self.api_key, "edit",
                                      sub="Saved privately" if has_key else f"Optional: {sp.key_env}"))
@@ -141,6 +156,30 @@ class AiHome(ui.Menu):
             items.append(ui.MenuItem(f"Install {sp.title}", self.install, "download",
                                      sub="Needs internet, a few minutes"))
         self.set_items(items)
+
+    def _check_login(self, path):
+        self._checking = True                   # shown as "Sign in" until the answer comes
+
+        def work():
+            try:
+                ok = bool(self.spec.login_status(path, self.env()))
+            except Exception:
+                ok = False
+
+            def done():
+                self._checking = False
+                if ok != self.signed_in:
+                    self.signed_in = ok
+                    if self.app and self.app.stack and self.app.stack[-1] is self:
+                        self.refresh()
+            if self.app:
+                self.app.call_soon(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def login_changed(self):
+        """After a sign-in from WAVE: check again and redraw the menu."""
+        self.signed_in = None
+        self.refresh()
 
     def _check_version(self, path):
         self.ver = version(path)
@@ -181,6 +220,15 @@ class AiHome(ui.Menu):
             self.refresh(); return
         os.makedirs(cwd, exist_ok=True)
         sp = self.spec
+        if sp.sign_in_flow and self.signed_in is False and not getattr(self, "_asked_sign_in", False):
+            self._asked_sign_in = True              # once per visit: "Start anyway" then means it
+            self.app.push(ui.Confirm(
+                "Sign in first?",
+                f"{sp.title} needs your Google account. Sign in here with a QR code: nothing to "
+                "type on the device.",
+                self.sign_in, yes="Sign in", no="Start anyway", icon="key",
+                on_no=lambda: self.start(cwd)))
+            return
         if sp.needs_trust and sp.needs_trust(cwd):
             def yes():
                 try:
@@ -242,6 +290,9 @@ class AiHome(ui.Menu):
                                    help="Created in ~/projects and opened right away."))
 
     def sign_in(self):
+        if self.spec.sign_in_flow:
+            self.spec.sign_in_flow(self)
+            return
         self.app.push(ui.Message("Signing in", self.spec.sign_in_help, "key"))
 
     def api_key(self):
@@ -262,6 +313,7 @@ class AiHome(ui.Menu):
         def finished(rc, out):
             self.ver = None
             self.node = None
+            self.signed_in = None
             self.app.toast("Done" if rc == 0 else "Failed, see log")
             self.refresh()
         self.app.push(ui.Busy(title, ["/bin/sh", "-c", cmd], finished, icon="download",

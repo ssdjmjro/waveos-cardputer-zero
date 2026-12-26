@@ -374,6 +374,12 @@ class App:
                     s.on_hide()
                 except Exception:
                     pass
+            for s in reversed(self.stack):         # terminal sessions: end and collect them
+                if hasattr(s, "end_sessions"):
+                    try:
+                        s.end_sessions()
+                    except BaseException:
+                        pass
             self.disp.close()
 
 
@@ -640,10 +646,12 @@ _EnterKey = _K("enter")
 
 
 class Confirm(Screen):
-    def __init__(self, title, message, on_yes, yes="OK", no="Cancel", icon="question", danger=False):
+    def __init__(self, title, message, on_yes, yes="OK", no="Cancel", icon="question", danger=False,
+                 on_no=None):
         super().__init__()
         self.title, self.message, self.on_yes, self.yes, self.no = title, message, on_yes, yes, no
         self.icon, self.danger, self.sel = icon, danger, 1 if danger else 0   # risky: Cancel first
+        self.on_no = on_no             # the second button's action (Esc still only closes)
 
     def on_key(self, k):
         if k.is_("left", "right", "tab"):
@@ -652,12 +660,14 @@ class Confirm(Screen):
             self.app.pop(self)
             if self.sel == 0 and self.on_yes:
                 self.on_yes()
+            elif self.sel == 1 and self.on_no:
+                self.on_no()
         elif k.is_("esc", "backspace"):
             self.app.pop(self)
         elif k.char in ("y", "Y"):
             self.app.pop(self); self.on_yes and self.on_yes()
         elif k.char in ("n", "N"):
-            self.app.pop(self)
+            self.app.pop(self); self.on_no and self.on_no()
 
     def draw(self, c):
         c.background()

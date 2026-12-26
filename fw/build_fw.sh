@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the WAVE OS firmware image for the CardputerZero:
-#   stock M5 image + wave.deb + waveos-zero.deb + Claude Code + Gemini CLI  ->  out/waveos-zero-<date>.img.xz
+#   stock M5 image + wave.deb + waveos-zero.deb (+ Claude Code if asked)  ->  out/waveos-zero-<date>.img.xz
 #
 # The stock image is never modified: the work happens in a qcow2 overlay booted in the emulator
 # (~/CardputerZero/emu) with the stock first-boot services masked for those boots only.
@@ -84,7 +84,7 @@ if [ $RESUME = 0 ]; then
   done
   "$CTL" pull /root/provision.log "$WORK/provision.log" >/dev/null || true
   grep -q '^PROVISION OK' "$WORK/provision.log" || { log "provisioning failed: see $WORK/provision.log"; tail -30 "$WORK/provision.log"; exit 1; }
-  log "provisioned: $(grep -E '^(claude|gemini|node) ' "$WORK/provision.log" | tr '\n' ' ')"
+  log "provisioned: $(grep -E '^(claude|agy) ' "$WORK/provision.log" | tr '\n' ' ')"
   "$CTL" sh 'systemctl poweroff --no-block; echo bye' >/dev/null || true
   wait_off
 else

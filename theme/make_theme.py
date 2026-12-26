@@ -248,7 +248,7 @@ def main():
     made += ["status_battery_background.png", "status_time_background.png", "time.png", "logo_lcd.png"]
 
     # WAVE app icons
-    for name in ("terminal", "files", "camera", "ssh", "python", "ir", "claude", "gemini", "settings", "store", "wave"):
+    for name in ("terminal", "files", "camera", "ssh", "python", "ir", "claude", "antigravity", "settings", "store", "wave"):
         save(icon(name, 100), "share", "waveos", "icons", f"{name}.png")
     save(icon("apps", 100), "share", "waveos", "icons", "m5stack.png")    # the home's M5Stack folder
     with open(os.path.join(OUT, "applaunch", "replaced.txt"), "w") as f:

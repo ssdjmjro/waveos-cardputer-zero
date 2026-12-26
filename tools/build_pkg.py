@@ -11,7 +11,7 @@
 import os, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 APPLAUNCH_BASE = "0.6.111"     # the APPLaunch release launcher/ builds the WAVE home screen from
 STAGE = os.path.join(ROOT, "build", "pkg")              # wave
 STAGE_FW = os.path.join(ROOT, "build", "pkg-fw")        # waveos-zero
@@ -28,7 +28,7 @@ APPS = [
     ("python", "Python IDE", "Write and run Python: editor with highlighting, shell, pip"),
     ("ir", "IR", "Universal remote, TV off, learn, sniff, library, macros"),
     ("claude", "Claude Code", "Claude Code coding agent"),
-    ("gemini", "Gemini", "Gemini CLI coding agent"),
+    ("antigravity", "Antigravity", "Google Antigravity CLI coding agent"),
     ("settings", "Settings", "Wi-Fi, Bluetooth, display, sound, battery, time, storage, security, updates"),
     ("store", "Store", "The M5 CardputerZero App Store, in the WAVE look"),
 ]
@@ -50,7 +50,7 @@ Replaces: waveos-zero (<< 1.7.0)
 Description: WAVE OS: ten apps and a home screen for the CardputerZero
  Terminal, Files, Camera (8 MP photos, video with sound, time-lapse, QR codes),
  SSH Hosts, Python IDE, IR (universal remote, TV off, learning, 9000-remote
- library), Claude Code and Gemini front ends, Settings (Wi-Fi, Bluetooth,
+ library), Claude Code and Antigravity front ends, Settings (Wi-Fi, Bluetooth,
  display, sound, battery, time, storage, security, updates) and a Store app that
  browses and installs from the M5 App Store through M5's own Store program. The
  WAVE OS app picks the home screen: WAVE's list (search, M5's apps in one folder)
@@ -293,6 +293,7 @@ def build_wave():
     os.chmod(os.path.join(STAGE, "usr/bin/wave-ir"), 0o755)
 
     theme = os.path.join(ROOT, "build/theme")
+    shutil.rmtree(theme, ignore_errors=True)        # no icons left over from apps since renamed
     subprocess.check_call([sys.executable, os.path.join(ROOT, "theme/make_theme.py"), theme])
     share = os.path.join(STAGE, "usr/share/waveos")
     copytree(os.path.join(theme, "share/waveos"), share)
