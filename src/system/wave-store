@@ -1,0 +1,57 @@
+#!/bin/sh
+# wave-store: M5's Store with the WAVE look. 1.7.1 test builds replaced M5's Store program
+# with a restyled build of it; WAVE OS now has its own Store app instead, and this helper
+# only puts M5's program back ("remove", run by the package). Part of the WAVE OS image
+# (package waveos-zero), not of the Store's "wave" package.
+#
+#   wave-store status    "wave" or "stock", then "supported" or "unsupported <launcher version>"
+#   wave-store apply     use WAVE's Store look          (root)
+#   wave-store remove    put M5's Store program back    (root)
+#   wave-store trigger   M5's launcher updater changed APPLaunch: step aside if it is not @BASE@
+#
+# M5's program is moved aside with dpkg-divert (to <name>.stock), so dpkg keeps updating it.
+set -e
+PKG=waveos-zero
+BIN=/usr/share/APPLaunch/bin/M5CardputerZero-AppStore
+WAVEBIN=/usr/lib/waveos/appstore-wave
+BASE=@BASE@
+
+stock_version() { dpkg-query -W -f='${Version}' applaunch 2>/dev/null | sed 's/-.*//'; }
+supported() { v=$(stock_version); [ -z "$v" ] || [ "$v" = "$BASE" ]; }
+active() { dpkg-divert --list "$BIN" 2>/dev/null | grep -q " by $PKG\$"; }
+need_root() { [ "$(id -u)" = 0 ] || { echo "wave-store: run as root (sudo wave-store $1)" >&2; exit 1; }; }
+
+apply() {
+  if ! supported; then
+    echo "wave-store: M5's launcher $(stock_version) is installed; WAVE's Store is built for $BASE" >&2
+    return 3
+  fi
+  [ -x "$WAVEBIN" ] || return 0
+  [ -e "$BIN" ] || [ -e "$BIN.stock" ] || return 0      # no Store on this system
+  dpkg-divert --package "$PKG" --quiet --add --rename --divert "$BIN.stock" "$BIN"
+  install -m 0755 "$WAVEBIN" "$BIN.new"
+  mv -f "$BIN.new" "$BIN"                             # a running Store keeps its old copy
+}
+
+remove() {
+  active || return 0
+  rm -f "$BIN"
+  dpkg-divert --package "$PKG" --quiet --remove --rename "$BIN"
+}
+
+case "${1:-status}" in
+  status)
+    if active; then echo wave; else echo stock; fi
+    if supported; then echo supported; else echo "unsupported $(stock_version)"; fi
+    ;;
+  apply)   need_root apply; apply ;;
+  remove)  need_root remove; remove ;;
+  trigger)
+    need_root trigger
+    if active && ! supported; then
+      remove
+      echo "wave-store: APPLaunch $(stock_version) installed, using its Store (WAVE's is built for $BASE)"
+    fi
+    ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

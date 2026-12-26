@@ -1,0 +1,50 @@
+{
+  "package_name": "wave",
+  "version": "1.7.1",
+  "app_name": "WAVE OS",
+  "bin_name": "wave-app",
+  "description": "WAVE OS: eight apps and a home screen for the CardputerZero",
+  "store": {
+    "summary": "Eight apps and a cleaner home screen: Terminal, Files, Camera, IR, Python, SSH",
+    "description": "WAVE OS adds eight apps to the CardputerZero and, if you want it, a new home screen.\n\nApps:\n- Terminal: tabs, three text sizes, links as QR codes, paste from your phone\n- Files: browse, view, copy, move, rename and delete; USB drives\n- Camera: 8 MP photos, video with sound, time-lapse, QR and Wi-Fi codes, manual controls, share to your phone\n- SSH Hosts: saved hosts, keys, and this device's SSH\n- Python IDE: editor with highlighting; run scripts, a shell, pip\n- IR: universal remote, TV off, learn any remote, a 9,000-remote library, macros\n- Claude Code and Gemini: front ends for the coding agents (each installs from its maker on first use and needs your own account)\n\nHome screen: open the WAVE OS app to choose.\n- M5's home screen (the default after installing): the stock carousel, with the WAVE apps in it.\n- WAVE home screen: M5's own launcher rebuilt with a list in place of the carousel. Type to search; WAVE apps on top, your Store downloads below, M5's apps in one folder. Settings and the Store work as before.\nSwitching needs your password and applies when you close the app. Uninstalling WAVE OS puts M5's home screen and images back exactly as they were. The WAVE home screen is built for APPLaunch 0.6.111; if M5's launcher updater installs a different version, WAVE steps aside and the M5 home screen returns.\n\nUnofficial: a community project, not made by or affiliated with M5Stack. Source: github.com/ssdjmjro/waveos-cardputer-zero",
+    "categories": [
+      "System Tools",
+      "Development"
+    ],
+    "screenshots": [
+      "screenshots/1-home.png",
+      "screenshots/2-wave-os.png",
+      "screenshots/3-terminal.png",
+      "screenshots/4-ir.png",
+      "screenshots/5-python.png",
+      "screenshots/6-files.png"
+    ],
+    "icon": "icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/ssdjmjro/waveos-cardputer-zero",
+    "author": {
+      "github": "ssdjmjro",
+      "display_name": "ssdjmjro"
+    },
+    "share_code": "WAVE",
+    "permissions": {
+      "camera": true,
+      "microphone": true,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": false
+    },
+    "locales": {
+      "zh-CN": {
+        "title": "WAVE OS",
+        "summary": "八款应用和更简洁的主屏：终端、文件、相机、红外、Python、SSH"
+      },
+      "ja": {
+        "title": "WAVE OS",
+        "summary": "8つのアプリと見やすいホーム画面：ターミナル、ファイル、カメラ、赤外線、Python、SSH"
+      }
+    }
+  }
+}

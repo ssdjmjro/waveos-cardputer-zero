@@ -12,7 +12,9 @@ import hashlib, json, os, re, subprocess, sys, tempfile, urllib.request
 
 REPO = "ssdjmjro/waveos-cardputer-zero"
 API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
-DEB = re.compile(r"^waveos-zero_([0-9][0-9A-Za-z.+~-]*)_arm64\.deb$")
+# a release carries wave_<ver>_arm64.deb (the apps and home screen) and, since 1.7,
+# waveos-zero_<ver>_arm64.deb (the firmware's system settings; older releases: everything)
+DEB = re.compile(r"^(wave|waveos-zero)_([0-9][0-9A-Za-z.+~-]*)_arm64\.deb$")
 
 
 def say(msg):
@@ -31,21 +33,30 @@ def newer(a, b):
 
 
 def installed():
-    r = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "waveos-zero"], capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else None
+    best = None
+    for pkg in ("wave", "waveos-zero"):
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Version}", pkg], capture_output=True, text=True)
+        v = r.stdout.strip() if r.returncode == 0 else ""
+        if v and (best is None or newer(v, best)):
+            best = v
+    return best
 
 
 def newest_release():
-    """-> (version, deb asset, sha256 asset or None, release name) of the highest version."""
+    """-> (version, [(deb asset, sha256 asset or None)], release name) of the highest version."""
     best = None
     for rel in json.loads(fetch(API, "application/vnd.github+json")):
         if rel.get("draft"):
             continue
         assets = {a["name"]: a for a in rel.get("assets", [])}
+        debs = {}
         for name, a in assets.items():
             m = DEB.match(name)
-            if m and (best is None or newer(m.group(1), best[0])):
-                best = (m.group(1), a, assets.get(name + ".sha256"), rel.get("name") or rel["tag_name"])
+            if m:
+                debs.setdefault(m.group(2), []).append((a, assets.get(name + ".sha256")))
+        for ver, files in debs.items():
+            if best is None or newer(ver, best[0]):
+                best = (ver, files, rel.get("name") or rel["tag_name"])
     return best
 
 
@@ -64,33 +75,37 @@ def main():
     if not rel:
         say("no WAVE OS package found in the releases")
         return 1
-    ver, deb, sums, title = rel
+    ver, files, title = rel
     if have and not newer(ver, have) and "--force" not in args:
         say(f"up to date ({have} is the newest)")
         return 0
     say(f"newest: {ver} ({title})")
     if "--check" in args:
         return 0
-    if not sums:
-        say("the release has no .sha256 for the package: not installing an unchecked file")
+    if any(sums is None for _, sums in files):
+        say("the release has no .sha256 for every package: not installing an unchecked file")
         return 1
     with tempfile.TemporaryDirectory(prefix="wave-update-") as tmp:
-        os.chmod(tmp, 0o755)                     # apt's sandbox user must read the file
-        path = os.path.join(tmp, deb["name"])
-        say(f"downloading {deb['name']} ({deb['size'] // 1024} KB)")
-        data = fetch(deb["browser_download_url"])
-        want = fetch(sums["browser_download_url"]).decode().split()[0].lower()
-        got = hashlib.sha256(data).hexdigest()
-        if got != want:
-            say(f"checksum mismatch (got {got[:12]}…, release says {want[:12]}…): not installing")
-            return 1
-        with open(path, "wb") as f:
-            f.write(data)
-        os.chmod(path, 0o644)
-        say("checksum ok; installing (asks for your password)")
+        os.chmod(tmp, 0o755)                     # apt's sandbox user must read the files
+        paths = []
+        for deb, sums in files:
+            path = os.path.join(tmp, deb["name"])
+            say(f"downloading {deb['name']} ({deb['size'] // 1024} KB)")
+            data = fetch(deb["browser_download_url"])
+            want = fetch(sums["browser_download_url"]).decode().split()[0].lower()
+            got = hashlib.sha256(data).hexdigest()
+            if got != want:
+                say(f"checksum mismatch for {deb['name']} (got {got[:12]}…, release says {want[:12]}…): "
+                    "not installing")
+                return 1
+            with open(path, "wb") as f:
+                f.write(data)
+            os.chmod(path, 0o644)
+            paths.append(path)
+        say("checksums ok; installing (asks for your password)")
         # WAVEOS_DEFER_RESTART: the home screen restarts when this app closes, not mid-install
         rc = subprocess.run(["sudo", "env", "WAVEOS_DEFER_RESTART=1", "DEBIAN_FRONTEND=noninteractive",
-                             "apt-get", "install", "-y", "--allow-downgrades", path]).returncode
+                             "apt-get", "install", "-y", "--allow-downgrades", *paths]).returncode
     if rc != 0:
         say(f"install failed (apt exit {rc}); nothing of yours was changed")
         return rc

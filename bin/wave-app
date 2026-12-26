@@ -1,21 +1,340 @@
-#!/usr/bin/python3
-"""Start a WAVE app: wave-app <name> (terminal, ssh, ir, claude, gemini)."""
-import importlib, os, subprocess, sys
-sys.path.insert(0, os.environ.get("WAVE_LIB", "/usr/lib/waveos"))
-name = (sys.argv[1] if len(sys.argv) > 1 else "terminal").replace("-", "_")
-sys.argv = [sys.argv[0]] + sys.argv[2:]
-import wavekit.theme
-wavekit.theme.set_accent(name)
-try:
-    importlib.import_module("waveapps." + name).main()
-finally:
-    # WAVE OS was updated from inside this app (e.g. in Terminal): the package left the
-    # home screen running so the update was not cut off; restart it now that the app is done
-    mark = f"/run/user/{os.getuid()}/waveos-relaunch"
-    if os.path.exists(mark):
+#!/usr/bin/python3 -S
+"""Start a WAVE app: wave-app <name> [args] (terminal, files, camera, settings, store, …).
+
+Quick start: a resident helper (wave-app --daemon, one per user) keeps Python, Pillow, the
+WAVE toolkit and every WAVE app's code loaded. wave-app asks it for the app and it starts a
+copy of itself (fork) that is ready in a fraction of a second, where loading all of that from
+the SD card took seconds. wave-app stays the app's stand-in for the launcher: it passes on its
+terminal, signals (Esc held: SIGTERM) and the exit code, and if it is killed the copy goes too.
+No helper (first app after boot, or WAVE OS was just updated): the app starts the old way and
+the helper is started for the next one.
+"""
+# -S: Python's site set-up (~0.2 s on the device) only runs if the app starts here (no helper)
+import marshal, os, struct, sys
+
+LIB = os.environ.get("WAVE_LIB", "/usr/lib/waveos")
+SOCK = f"/run/user/{os.getuid()}/wave-app.sock"
+SIGS = {b"T": 15, b"I": 2, b"H": 1, b"Q": 3}
+
+
+# -- the app itself (in a copy made by the helper, or the old way) ---------------------------
+def run_app(argv):
+    import importlib, subprocess
+    name = (argv[1] if len(argv) > 1 else "terminal").replace("-", "_")
+    sys.argv = [argv[0]] + argv[2:]
+    if name == "camera":
+        importlib.import_module("waveapps.camwarm")   # libcamera loads while the rest of the app does
+    import wavekit.theme
+    wavekit.theme.set_accent(name)
+    try:
+        importlib.import_module("waveapps." + name).main()
+    finally:
+        # WAVE OS was updated from inside this app (e.g. in Terminal): the package left the
+        # home screen running so the update was not cut off; restart it now that the app is done
+        mark = f"/run/user/{os.getuid()}/waveos-relaunch"
+        if os.path.exists(mark):
+            try:
+                os.remove(mark)
+                subprocess.Popen(["systemctl", "--user", "--no-block", "restart", "APPLaunch.service"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+
+# -- the stand-in ------------------------------------------------------------------------------
+def via_helper(argv):
+    """Run the app in the helper; returns its exit code, or None when there is no helper.
+    Only built-in modules here (_socket, _signal, marshal): this runs before every app."""
+    import _signal, _socket
+    if os.environ.get("WAVE_NO_HELPER") or os.environ.get("WAVE_PNG"):
+        return None
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    try:
+        s.connect(SOCK)
+        msg = marshal.dumps({"argv": argv, "env": dict(os.environ), "cwd": os.getcwd()})
+        s.sendmsg([struct.pack("<I", len(msg)) + msg],
+                  [(_socket.SOL_SOCKET, _socket.SCM_RIGHTS, struct.pack("3i", 0, 1, 2))])
+        first = s.recv(1)
+    except OSError:
+        s.close()
+        return None
+    if first != b"R":                               # "S": the helper's code is stale (updated)
+        s.close()
+        return None
+
+    def forward(sig, _frame):
+        for k, v in SIGS.items():
+            if v == sig:
+                try:
+                    s.send(k)
+                except OSError:
+                    pass
+    for sig in SIGS.values():
+        _signal.signal(sig, forward)
+    data = b""
+    while len(data) < 4:
         try:
-            os.remove(mark)
-            subprocess.Popen(["systemctl", "--user", "--no-block", "restart", "APPLaunch.service"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            part = s.recv(4 - len(data))
+        except InterruptedError:
+            continue
         except OSError:
+            return 1
+        if not part:
+            return 1
+        data += part
+    return struct.unpack("<i", data)[0]
+
+
+def start_helper():
+    """Start the helper in its own systemd unit, so the launcher's clean-up after this app
+    (which ends this app's whole process group) leaves it alone. No lower priority or OOM
+    preference here: the apps it starts would inherit them and could not undo them."""
+    import subprocess
+    try:
+        subprocess.Popen(["systemd-run", "--user", "--quiet", "--collect", "--unit=wave-app-helper",
+                          sys.executable, "-S", os.path.abspath(__file__),
+                          "--daemon"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+# -- the helper --------------------------------------------------------------------------------
+def code_stamp():
+    """Changes when WAVE OS is updated (dpkg rewrites the package's file list)."""
+    try:
+        return os.stat("/var/lib/dpkg/info/wave.list").st_mtime_ns
+    except OSError:
+        return 0
+
+
+def preload():
+    import importlib
+    sys.path.insert(0, LIB)
+    from PIL import Image
+    from wavekit import glyphs, theme, ui           # noqa: F401
+    Image.init()                                    # every picture format, loaded once here
+    glyphs.glyph_mask("question", 16)               # the icons drawn ahead (glyphs.bin)
+    try:
+        theme.background()
+    except Exception:
+        pass
+    sample = "".join(chr(c) for c in range(32, 127)) + "…•·°±×◀▶▲▼⏎"
+    for kind in ("regular", "medium", "semibold", "bold"):
+        for size in (9, 10, 11, 12, 13, 14, 16, 20):
+            try:
+                theme.font(kind, size).getmask(sample)       # loads the font's letters
+            except Exception:
+                pass
+    for name in ("settings", "store", "terminal", "files", "camera", "ssh", "ir", "claude", "gemini",
+                 "python", "wave"):
+        try:
+            importlib.import_module("waveapps." + name)
+        except Exception:
             pass
+    # not libcamera: loading it starts threads, and a copy of a process with threads can hang
+    import threading
+    if threading.active_count() > 1:
+        raise SystemExit("wave-app helper: something started a thread while loading; not starting")
+
+
+def child(conn, fds, req):
+    """In the copy: become the app."""
+    import signal, threading
+    os.setpgid(0, 0)
+    for i, fd in enumerate(fds[:3]):
+        os.dup2(fd, i)
+    for fd in fds:
+        if fd > 2:
+            os.close(fd)
+    signal.set_wakeup_fd(-1)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGCHLD):
+        signal.signal(sig, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    os.environ.clear()
+    os.environ.update(req.get("env", {}))
+    try:
+        os.chdir(req.get("cwd") or "/")
+    except OSError:
+        os.chdir(os.path.expanduser("~"))
+    sys.stdin = open(0, "r", closefd=False)
+    sys.stdout = open(1, "w", buffering=1, closefd=False)
+    sys.stderr = open(2, "w", buffering=1, closefd=False)
+
+    def watch():                                     # signals from the stand-in; gone: so are we
+        while True:
+            try:
+                b = conn.recv(1)
+            except InterruptedError:
+                continue
+            except OSError:
+                b = b""
+            if not b:
+                try:
+                    os.killpg(0, signal.SIGTERM)
+                finally:
+                    os._exit(1)
+            if b in SIGS:
+                os.kill(os.getpid(), SIGS[b])
+    threading.Thread(target=watch, daemon=True).start()
+    code = 0
+    try:
+        run_app(req["argv"])
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        code = 1
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code)
+
+
+def daemon():
+    import selectors, signal, socket
+    stamp = code_stamp()
+    preload()
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK)
+    os.chmod(SOCK, 0o600)
+    srv.listen(8)
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.set_blocking(w, False)
+    signal.set_wakeup_fd(w)
+    signal.signal(signal.SIGCHLD, lambda *a: None)
+    sel = selectors.DefaultSelector()
+    sel.register(srv, selectors.EVENT_READ, "accept")
+    sel.register(r, selectors.EVENT_READ, "child")
+    kids = {}                                        # pid -> connection to its stand-in
+    stale = False
+    if os.fork() == 0:                               # meanwhile, quietly: the Store's quick catalogue
+        try:
+            os.nice(15)
+            srv.close()
+            from waveapps import store
+            store.load_catalogue()
+        finally:
+            os._exit(0)
+    while True:
+        for key, _ in sel.select(timeout=60):
+            if key.data == "child":
+                try:
+                    os.read(r, 512)
+                except OSError:
+                    pass
+                while True:
+                    try:
+                        pid, status = os.waitpid(-1, os.WNOHANG)
+                    except ChildProcessError:
+                        break
+                    if pid == 0:
+                        break
+                    conn = kids.pop(pid, None)
+                    if conn:
+                        code = os.waitstatus_to_exitcode(status)
+                        try:
+                            conn.send(struct.pack("<i", code if code >= 0 else 128 - code))
+                        except OSError:
+                            pass
+                        conn.close()
+                continue
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            fds = []
+            try:
+                conn.settimeout(5)
+                msg, anc, _flags, _addr = conn.recvmsg(1 << 20, socket.CMSG_SPACE(3 * 4))
+                for level, kind, data in anc:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                        fds += list(struct.unpack(f"{len(data) // 4}i", data[:len(data) - len(data) % 4]))
+                n = struct.unpack_from("<I", msg)[0]
+                body = msg[4:]
+                while len(body) < n:
+                    part = conn.recv(n - len(body))
+                    if not part:
+                        raise OSError("short request")
+                    body += part
+                req = marshal.loads(body)
+                conn.settimeout(None)
+                if len(fds) < 3:
+                    raise OSError("no terminal passed")
+            except (OSError, ValueError, EOFError, TypeError, struct.error):
+                conn.close()
+                for fd in fds:
+                    os.close(fd)
+                continue
+            if stale or code_stamp() != stamp:
+                stale = True
+                try:
+                    conn.send(b"S")
+                except OSError:
+                    pass
+                conn.close()
+                for fd in fds:
+                    os.close(fd)
+                continue
+            try:
+                conn.send(b"R")
+            except OSError:
+                conn.close()
+                for fd in fds:
+                    os.close(fd)
+                continue
+            pid = os.fork()
+            if pid == 0:
+                srv.close()
+                os.close(r)
+                os.close(w)
+                for other in kids.values():
+                    other.close()
+                child(conn, fds, req)
+            for fd in fds:
+                os.close(fd)
+            kids[pid] = conn
+        if (stale or code_stamp() != stamp) and not kids:
+            # updated: start afresh with the new code (apps still running keep the old one)
+            srv.close()
+            try:
+                os.unlink(SOCK)
+            except OSError:
+                pass
+            os.execv(sys.executable, [sys.executable, "-S", os.path.abspath(__file__), "--daemon"])
+
+
+def full_python():
+    """What -S left out: site-packages (Pillow, pyte, …)."""
+    import site
+    site.main()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--daemon"]:
+        full_python()
+        daemon()
+    if sys.argv[1:2] == ["--start-helper"]:
+        import _socket
+        probe = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        try:
+            probe.connect(SOCK)                      # one is running (it drops this empty request)
+        except OSError:
+            start_helper()
+        probe.close()
+        sys.exit(0)
+    code = via_helper(sys.argv)
+    if code is not None:
+        sys.exit(code)
+    full_python()
+    if not os.environ.get("WAVE_PNG"):
+        start_helper()                               # ready for the next app
+    sys.path.insert(0, LIB)
+    run_app(sys.argv)

@@ -150,7 +150,7 @@ echo "== logs and temp files"
 rm -rf /var/log/journal/*/
 find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete
 find /var/log -type f -exec truncate -s 0 {} +
-rm -rf /root/waveos-zero.deb /root/provision.sh /root/provision.log /root/.provision-start \
+rm -rf /root/waveos-zero.deb /root/wave.deb /root/provision.sh /root/provision.log /root/.provision-start \
        /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb
 
 echo "== still different from stock in /etc /var/lib /home /root (review: should be package changes only)"

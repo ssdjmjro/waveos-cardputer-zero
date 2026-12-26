@@ -5,7 +5,12 @@ menu: link -> QR, paste from phone, text size, scrollback, tabs, quit.
 """
 import base64, errno, fcntl, functools, json, os, pty, re, signal, struct, termios, time
 
+from collections import deque
+
 import pyte
+import pyte.charsets
+import pyte.modes
+import pyte.screens
 from PIL import Image, ImageDraw, ImageFont
 
 from . import theme as T
@@ -13,6 +18,7 @@ from .display import W, H
 from . import ui, sysinfo
 
 BAR_H = 11
+PUMP_BUDGET = 0.06     # s of output parsing per frame at most
 
 # size name -> candidate fonts (file, pixel size); first that exists wins
 FONT_SPECS = {      # Debian ships Spleen 5x8 only as PCF: FreeType reads that too, crisp and 8 px tall
@@ -137,10 +143,77 @@ class GlyphCache:
         return m
 
 
-class WaveTermScreen(pyte.HistoryScreen):
-    def __init__(self, cols, rows, session):
-        super().__init__(cols, rows, history=2000, ratio=0.5)
+_LAT1 = pyte.charsets.LAT1_MAP
+_Char = pyte.screens.Char
+_new_char = tuple.__new__
+_PLAIN_RUN = re.compile(r"[\x20-\x7e]+")      # printable ASCII: one cell each, same in every font
+
+
+class _History:
+    def __init__(self, size):
+        self.top = deque(maxlen=size)
+
+
+class WaveTermScreen(pyte.Screen):
+    """pyte screen with scrollback, built for speed on the device's CPU.
+
+    pyte's HistoryScreen wraps every attribute access in __getattribute__ for its page
+    flipping, which we never use: that alone cost ~2/3 of the parse time. This keeps only
+    the scrolled-off rows (history.top, like HistoryScreen) and writes runs of plain ASCII
+    text straight into the row instead of one namedtuple _replace per character."""
+
+    def __init__(self, cols, rows, session, history=2000):
+        self.history = _History(history)
+        super().__init__(cols, rows)
         self.session = session
+
+    def reset(self):
+        super().reset()
+        self.history.top.clear()
+
+    def erase_in_display(self, how=0, *args, **kwargs):
+        super().erase_in_display(how, *args, **kwargs)
+        if how == 3:                       # "clear scrollback" (clear, Ctrl+L in some shells)
+            self.history.top.clear()
+
+    def index(self):
+        top, bottom = self.margins or pyte.screens.Margins(0, self.lines - 1)
+        if self.cursor.y == bottom:
+            self.history.top.append(self.buffer[top])
+        super().index()
+
+    def draw(self, data):
+        # the fast path needs: the Latin-1 charset (ASCII maps to itself), replace mode,
+        # auto-wrap on; anything else (line-drawing charset, insert mode) goes the slow way
+        if (self.charset or self.g0_charset is not _LAT1 or pyte.modes.IRM in self.mode
+                or pyte.modes.DECAWM not in self.mode):
+            return super().draw(data)
+        pos, n = 0, len(data)
+        cur, cols, slow = self.cursor, self.columns, super().draw
+        while pos < n:
+            m = _PLAIN_RUN.match(data, pos)
+            if not m:                       # one non-ASCII character (wide, combining, symbol…)
+                end = pos + 1
+                while end < n and not ("\x20" <= data[end] <= "\x7e"):
+                    end += 1
+                slow(data[pos:end])
+                pos = end
+                continue
+            end = m.end()
+            while pos < end:
+                if cur.x >= cols:           # wrap exactly as pyte does
+                    self.dirty.add(cur.y)
+                    self.carriage_return()
+                    self.linefeed()
+                take = min(end - pos, cols - cur.x)
+                rest = tuple(cur.attrs)[1:]
+                x = cur.x
+                line = self.buffer[cur.y]
+                for i, ch in enumerate(data[pos:pos + take]):
+                    line[x + i] = _new_char(_Char, (ch,) + rest)
+                cur.x = x + take
+                pos += take
+            self.dirty.add(cur.y)
 
     def write_process_input(self, data):
         self.session.write(data.encode())
@@ -220,11 +293,18 @@ class Session:
         self.write(data)
 
     def pump(self):
-        """Read pending output; returns False when the child has gone."""
+        """Read pending output; returns False when the child has gone.
+
+        Parsing stops after PUMP_BUDGET seconds even if more is waiting, so a flood of output
+        (cat of a big file, a build log) still shows frames and lets Ctrl+C through; the
+        rest is read on the next turn of the loop (the pty stays readable)."""
         got = False
+        t_end = time.monotonic() + PUMP_BUDGET
         while True:
+            if got and time.monotonic() > t_end:
+                break
             try:
-                data = os.read(self.fd, 65536)
+                data = os.read(self.fd, 16384)
             except BlockingIOError:
                 break
             except OSError as e:
@@ -432,6 +512,7 @@ class TermScreen(ui.Screen):
     # -- geometry
     def _setup_font(self):
         self.g = GlyphCache(self.size)
+        self._row_cache = {}
         top = BAR_H if self.show_bar else 0
         self.top = top
         self.cols = max(10, W // self.g.cw)
@@ -729,27 +810,64 @@ class TermScreen(ui.Screen):
         c.img.paste(img)
 
     def _draw_row(self, img, row, y, ncols):
+        """One text row. Rows are cached by content: when output scrolls every row is dirty,
+        but all of them except the new one were drawn before (one row lower), so they cost a
+        single paste. A fresh row fills its background once and then draws only the cells
+        that are not plain spaces on the default background."""
         g = self.g
+        key = tuple(row[x] for x in range(ncols))
+        cache = self._row_cache
         py = self.y0 + y * g.ch
+        hit = cache.get(key)
+        if hit is not None:
+            img.paste(hit, (0, py))
+            return
+        img.paste(DEFAULT_BG, (0, py, W, py + g.ch))
         x = 0
         while x < ncols:
             ch = row[x]
-            data = ch.data or " "
-            fg = color(ch.fg, DEFAULT_FG, ch.bold)
-            bg = color(ch.bg, DEFAULT_BG)
-            if ch.reverse:
-                fg, bg = bg, fg
-            wide = x + 1 < ncols and row[x + 1].data == "" and data != " "
-            span = 2 if wide else 1
-            px = self.x0 + x * g.cw
-            img.paste(bg, (px, py, px + g.cw * span, py + g.ch))
-            if data.strip():
-                img.paste(fg, (px, py, px + g.cw * span, py + g.ch), g.mask(data, wide))
-            if ch.underscore:
-                img.paste(fg, (px, py + g.ch - 1, px + g.cw * span, py + g.ch))
-            x += span
+            if (ch.data == " " and ch.bg == "default" and not ch.reverse and not ch.underscore
+                    and not (x + 1 < ncols and row[x + 1].data == "")):
+                x += 1
+                continue
+            x += self._draw_cell(img, row, x, py, ncols)
+        if len(cache) >= 160:
+            cache.pop(next(iter(cache)))            # oldest first (dicts keep insertion order)
+        cache[key] = img.crop((0, py, W, py + g.ch))
+
+    def _draw_cell(self, img, row, x, py, ncols):
+        """One cell (or a wide character's two) through the glyph cache -> cells used."""
+        g = self.g
+        ch = row[x]
+        data = ch.data or " "
+        fg = color(ch.fg, DEFAULT_FG, ch.bold)
+        bg = color(ch.bg, DEFAULT_BG)
+        if ch.reverse:
+            fg, bg = bg, fg
+        wide = x + 1 < ncols and row[x + 1].data == "" and data != " "
+        span = 2 if wide else 1
+        px = self.x0 + x * g.cw
+        img.paste(bg, (px, py, px + g.cw * span, py + g.ch))
+        if data.strip():
+            img.paste(fg, (px, py, px + g.cw * span, py + g.ch), g.mask(data, wide))
+        if ch.underscore:
+            img.paste(fg, (px, py + g.ch - 1, px + g.cw * span, py + g.ch))
+        return span
+
+    def _draw_row_cells(self, img, row, y, ncols):
+        py = self.y0 + y * self.g.ch
+        x = 0
+        while x < ncols:
+            x += self._draw_cell(img, row, x, py, ncols)
 
     def _draw_bar(self, img):
+        # the bar only changes with the minute, the battery or the tabs: drawing it costs
+        # several ms on the device, so it is drawn again only then
+        key = (time.strftime("%H:%M"), sysinfo.battery(), self.cur,
+               tuple(s.title_override or s.title for s in self.sessions))
+        if getattr(self, "_bar_key", None) == key:
+            img.paste(self._bar_img, (0, 0))
+            return
         bar = Image.new("RGB", (W, BAR_H), (10, 10, 11))
         d = ImageDraw.Draw(bar)
         f = T.font("medium", 9)
@@ -768,6 +886,7 @@ class TermScreen(ui.Screen):
             else:
                 d.text((x + 4, 0), t, font=f, fill=T.FAINT)
             x += tw + 12
+        self._bar_key, self._bar_img = key, bar
         img.paste(bar, (0, 0))
 
     def _draw_scroll_marker(self, img, s):

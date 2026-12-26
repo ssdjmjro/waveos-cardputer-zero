@@ -1,0 +1,132 @@
+#!/bin/sh
+# wave-home: which home screen the CardputerZero shows: WAVE's (a list with search, M5's apps
+# in one folder, the WAVE look) or M5's own (the carousel; the WAVE apps sit in it).
+#
+#   wave-home status     "wave" or "stock", then "supported" or "unsupported <launcher version>"
+#   wave-home wave       use the WAVE home screen          (root)
+#   wave-home stock      use M5's home screen              (root)
+#
+# Used by the package itself: reapply (after an update), trigger (M5's launcher updater changed
+# APPLaunch), uninstall (before the package is removed). The choice is kept in $STATE.
+#
+# How: WAVE's home is M5's launcher, APPLaunch @BASE@, built from source with a list in place of
+# the carousel, plus the WAVE images. Each file it replaces is moved aside with dpkg-divert
+# (to <name>.stock), so dpkg keeps updating M5's files under their new names and "stock" puts
+# every one of them back. The launcher restarts to show the change; when this runs inside the
+# launcher (from a WAVE app), it restarts when that app closes instead.
+set -e
+PKG=wave
+IMG=/usr/share/APPLaunch/share/images
+THEME=/usr/share/waveos/theme/applaunch
+BIN=/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
+WAVEBIN=/usr/lib/waveos/applaunch-wave
+STOREBIN=/usr/share/APPLaunch/bin/M5CardputerZero-AppStore
+BASE=@BASE@
+STATE=/var/lib/waveos/home
+
+stock_version() { dpkg-query -W -f='${Version}' applaunch 2>/dev/null | sed 's/-.*//'; }
+supported() { v=$(stock_version); [ -z "$v" ] || [ "$v" = "$BASE" ]; }
+diverted_by() { dpkg-divert --list 2>/dev/null | sed -n "s/^diversion of \(.*\) to .* by $1\$/\1/p"; }
+active() { diverted_by "$PKG" | grep -qxF "$BIN" || diverted_by waveos-zero | grep -qxF "$BIN"; }
+choice() { cat "$STATE" 2>/dev/null || true; }
+remember() { mkdir -p "$(dirname "$STATE")"; echo "$1" > "$STATE"; }
+
+restart_launchers() {    # APPLaunch is a systemd user service: restart it for logged-in users
+  [ -z "$WAVEOS_NO_RESTART" ] || return 0
+  for uid in $(ls /run/user 2>/dev/null); do
+    u=$(id -nu "$uid" 2>/dev/null) || continue
+    systemctl --user -M "$u@" daemon-reload >/dev/null 2>&1 || true
+    # started from an app the launcher runs (the WAVE OS app, Terminal, the Store): restarting
+    # the launcher now would stop that app midway, so the launcher restarts when it closes
+    if [ -n "$WAVEOS_DEFER_RESTART" ] || grep -q "user@$uid\.service/.*APPLaunch\.service" /proc/$$/cgroup 2>/dev/null; then
+      if [ -d "/run/user/$uid" ]; then
+        : > "/run/user/$uid/waveos-relaunch" && chown "$uid" "/run/user/$uid/waveos-relaunch" || true
+      fi
+      continue
+    fi
+    systemctl --user -M "$u@" try-restart APPLaunch.service >/dev/null 2>&1 || true
+  done
+}
+
+undivert() {             # put back every file the given package moved aside
+  for d in $(diverted_by "$1"); do
+    [ "$d" = "$STOREBIN" ] && continue   # the WAVE Store (waveos-zero's wave-store) is not the home screen
+    rm -f "$d"
+    dpkg-divert --package "$1" --quiet --remove --rename "$d"
+  done
+}
+
+use_wave() {
+  if ! supported; then
+    echo "wave-home: M5's launcher $(stock_version) is installed; WAVE's home screen is built for $BASE" >&2
+    return 3
+  fi
+  undivert waveos-zero              # WAVE OS 1.6 and older did this as package waveos-zero
+  if [ -d "$IMG" ] && [ -d "$THEME" ]; then
+    for f in "$THEME"/*.png; do
+      n=$(basename "$f")
+      [ -e "$IMG/$n" ] || [ -e "$IMG/$n.stock" ] || continue
+      dpkg-divert --package "$PKG" --quiet --add --rename --divert "$IMG/$n.stock" "$IMG/$n"
+      cp -f "$f" "$IMG/$n"
+    done
+  fi
+  if [ -e "$BIN" ] || [ -e "$BIN.stock" ]; then
+    dpkg-divert --package "$PKG" --quiet --add --rename --divert "$BIN.stock" "$BIN"
+    install -m 0755 "$WAVEBIN" "$BIN.new"
+    mv -f "$BIN.new" "$BIN"
+  fi
+  /usr/lib/waveos/waveos-defaults || true     # M5's file manager hidden: WAVE's Files replaces it
+}
+
+use_stock() {
+  undivert "$PKG"
+  undivert waveos-zero
+  /usr/lib/waveos/waveos-defaults --undo || true   # M5's file manager back in its home screen
+}
+
+need_root() { [ "$(id -u)" = 0 ] || { echo "wave-home: run as root (sudo wave-home $1)" >&2; exit 1; }; }
+
+case "${1:-status}" in
+  status)
+    if active; then echo wave; else echo stock; fi
+    if supported; then echo supported; else echo "unsupported $(stock_version)"; fi
+    ;;
+  wave)
+    need_root wave
+    use_wave
+    remember wave
+    restart_launchers
+    ;;
+  stock)
+    need_root stock
+    use_stock
+    remember stock
+    restart_launchers
+    ;;
+  reapply)                # after an install or update: keep the home screen that was chosen
+    need_root reapply
+    c=$(choice)
+    if [ -z "$c" ] && active; then c=wave; fi     # updating from WAVE OS 1.6 or older
+    if [ "$c" = wave ]; then
+      if use_wave; then remember wave; else use_stock; fi
+      restart_launchers
+    fi
+    ;;
+  trigger)                # M5's launcher updater installed another APPLaunch: its files match its
+    need_root trigger     # own home screen, so step aside (a WAVE update for it brings ours back)
+    if active && ! supported; then
+      use_stock
+      echo "wave-home: APPLaunch $(stock_version) installed, using its home screen (WAVE's is built for $BASE)"
+      restart_launchers
+    fi
+    ;;
+  uninstall)
+    need_root uninstall
+    if active; then use_stock; restart_launchers; fi
+    rm -f "$STATE"
+    ;;
+  *)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

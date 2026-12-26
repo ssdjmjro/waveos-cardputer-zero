@@ -50,13 +50,22 @@ _LO_GREEN = [((v >> 2) & 0x07) << 5 for v in range(256)]
 _LO_BLUE = [v >> 3 for v in range(256)]
 
 
+def _lut(band, table):
+    # Image.point() rounds all 256 table entries in Python on every call (a few ms per frame
+    # on the device for four tables); the C call underneath takes the int table as it is
+    try:
+        return band._new(band.im.point(table, None))
+    except Exception:
+        return band.point(table)
+
+
 def rgb565(img, red_high=True):
     """Pillow RGB image -> RGB565 little-endian bytes (BGR565 when red_high is False)."""
     r, g, b = img.split()
     if not red_high:
         r, b = b, r
-    hi = ImageChops.add(r.point(_HI_RED), g.point(_HI_GREEN))     # bits never overlap: add == or
-    lo = ImageChops.add(g.point(_LO_GREEN), b.point(_LO_BLUE))
+    hi = ImageChops.add(_lut(r, _HI_RED), _lut(g, _HI_GREEN))     # bits never overlap: add == or
+    lo = ImageChops.add(_lut(g, _LO_GREEN), _lut(b, _LO_BLUE))
     return Image.merge("LA", (lo, hi)).tobytes()
 
 
@@ -91,30 +100,32 @@ class Framebuffer:
         y1 = self.h if y1 is None else min(y1, self.h)
         if y1 <= y0:
             return
-        data = memoryview(self._convert(img, y0, y1))
-        rb, n = self.rb, y1 - y0
-        # only write the band of rows that changed since the last frame: framebuffer
-        # writes are the expensive part (SPI panel / emulated GPU), not drawing
-        last = self._last
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        # only convert and write the band of rows that changed since the last frame: the
+        # pixel format conversion and the panel writes (SPI on the device) are the expensive
+        # part. The changed band is found in C (difference + bbox), so a keystroke that
+        # touches one text row costs a few rows of work instead of the whole screen.
         now = time.monotonic()
+        last = self._last
         if now - self._full_at > 2.0:            # repaint everything now and then,
             last = None                          # in case something else drew on the panel
         if last is not None:
-            old = memoryview(last)
-            a = 0
-            while a < n and data[a * rb:(a + 1) * rb] == old[(y0 + a) * rb:(y0 + a + 1) * rb]:
-                a += 1
-            if a == n:
+            if (y0, y1) == (0, self.h) and img.size == last.size:
+                box = ImageChops.difference(img, last).getbbox()       # no copies for a whole frame
+            else:
+                box = ImageChops.difference(img.crop((0, y0, self.w, y1)), last.crop((0, y0, self.w, y1))).getbbox()
+            if box is None:
                 return
-            b = n
-            while b > a and data[(b - 1) * rb:b * rb] == old[(y0 + b - 1) * rb:(y0 + b) * rb]:
-                b -= 1
-            old.release()
-            last[(y0 + a) * rb:(y0 + b) * rb] = data[a * rb:b * rb]
-            data, y0, y1 = data[a * rb:b * rb], y0 + a, y0 + b
+            y0, y1 = y0 + box[1], y0 + box[3]
+            last.paste(img.crop((0, y0, self.w, y1)), (0, y0))
         elif y0 == 0 and y1 == self.h:
-            self._last = bytearray(data)
+            self._last = img.crop((0, 0, self.w, self.h))   # a copy: callers reuse their image
             self._full_at = now
+        else:
+            self._last = None
+        data = memoryview(self._convert(img, y0, y1))
+        rb = self.rb
         if rb == self.stride:
             self.mem[y0 * self.stride:y1 * self.stride] = data
         else:

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the WAVE OS firmware image for the CardputerZero:
-#   stock M5 image + waveos-zero.deb + Claude Code + Gemini CLI  ->  out/waveos-zero-<date>.img.xz
+#   stock M5 image + wave.deb + waveos-zero.deb + Claude Code + Gemini CLI  ->  out/waveos-zero-<date>.img.xz
 #
 # The stock image is never modified: the work happens in a qcow2 overlay booted in the emulator
 # (~/CardputerZero/emu) with the stock first-boot services masked for those boots only.
@@ -22,6 +22,7 @@ ROOT=$(dirname "$HERE")
 EMU=${EMU:-$HOME/CardputerZero/emu}
 STOCK=${STOCK:-$HOME/CardputerZero/images/cardputerzero-trixie-arm64-20261119.img}
 DEB=$(ls "$ROOT"/dist/waveos-zero_*_arm64.deb | sort -V | tail -1)
+APPDEB="$ROOT/dist/wave_$(basename "$DEB" | sed 's/^waveos-zero_//')"     # wave_<same version>_arm64.deb
 OUT="$ROOT/out"
 WORK=${WORK:-$HERE/work}
 export CP0EMU_STATE="$WORK/state"
@@ -65,10 +66,11 @@ trap cleanup_emu EXIT
 mkdir -p "$OUT"
 
 if [ $RESUME = 0 ]; then
-  [ -f "$DEB" ] || { echo "build the package first: tools/build_pkg.py"; exit 1; }
+  [ -f "$DEB" ] && [ -f "$APPDEB" ] || { echo "build the packages first: tools/build_pkg.py"; exit 1; }
   rm -rf "$WORK"; mkdir -p "$CP0EMU_STATE"
   log "boot 1: provisioning the stock image with $(basename "$DEB")"
   boot --fresh
+  "$CTL" push "$APPDEB" /root/wave.deb >/dev/null
   "$CTL" push "$DEB" /root/waveos-zero.deb >/dev/null
   "$CTL" push "$HERE/provision.sh" /root/provision.sh >/dev/null
   "$CTL" sh "chmod +x /root/provision.sh; systemd-run --quiet --unit=wave-provision --collect --setenv=WAVE_WITH_CLAUDE=$WITH_CLAUDE -p StandardOutput=file:/root/provision.log -p StandardError=file:/root/provision.log /root/provision.sh; echo started"
@@ -93,10 +95,11 @@ log "boot 2: finalizing with the stock image attached read-only"
 : > "$CP0EMU_STATE/serial.log"
 boot --extra-disk "$STOCK"
 if [ $RESUME = 1 ]; then
-  [ -f "$DEB" ] || { echo "build the package first: tools/build_pkg.py"; exit 1; }
-  log "  installing $(basename "$DEB")"
+  [ -f "$DEB" ] && [ -f "$APPDEB" ] || { echo "build the packages first: tools/build_pkg.py"; exit 1; }
+  log "  installing $(basename "$APPDEB") and $(basename "$DEB")"
+  "$CTL" push "$APPDEB" /root/wave.deb >/dev/null
   "$CTL" push "$DEB" /root/waveos-zero.deb >/dev/null
-  out=$(timeout 900 "$CTL" sh --timeout 890 'WAVEOS_NO_RESTART=1 dpkg -i /root/waveos-zero.deb >/root/deb.log 2>&1; echo "rc=$?"; dpkg-query -W -f="\${Version}" waveos-zero' || true)
+  out=$(timeout 900 "$CTL" sh --timeout 890 'WAVEOS_NO_RESTART=1 dpkg -i /root/wave.deb /root/waveos-zero.deb >/root/deb.log 2>&1; echo "rc=$?"; dpkg-query -W -f="\${Version}" waveos-zero' || true)
   echo "$out" | grep -q '^rc=0' || { log "package install failed: $out"; "$CTL" sh 'tail -20 /root/deb.log' || true; exit 1; }
   "$CTL" sh 'rm -f /root/deb.log' >/dev/null || true
   log "  waveos-zero $(echo "$out" | tail -1) installed"

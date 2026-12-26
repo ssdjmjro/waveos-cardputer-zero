@@ -12,7 +12,7 @@ apt-get install -y -q --no-install-recommends \
   python3-pyte python3-qrcode fonts-spleen fonts-terminus-otb fonts-inter \
   openssh-client curl ca-certificates xz-utils
 step "WAVE OS package"
-WAVEOS_NO_RESTART=1 dpkg -i /root/waveos-zero.deb
+WAVEOS_NO_RESTART=1 dpkg -i /root/wave.deb /root/waveos-zero.deb
 
 if [ "${WAVE_WITH_CLAUDE:-0}" = 1 ]; then
   # personal images only: Anthropic's terms allow using Claude Code, not redistributing it

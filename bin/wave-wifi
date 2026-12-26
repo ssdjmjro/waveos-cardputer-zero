@@ -244,7 +244,9 @@ def connect(argv):
                    " Check the name, move closer, or add --hidden for a hidden network."))
             return 1
     sec = max(seen, key=lambda x: x["signal"])["security"] if seen else "WPA2"
-    pw = "" if sec == "open" else getpass.getpass(f"Password for {ssid}: ")
+    # WAVE_WIFI_PASSWORD: given by an app (Camera reads it from a Wi-Fi QR code); an
+    # environment is private to the user, unlike the command line
+    pw = "" if sec == "open" else (os.environ.get("WAVE_WIFI_PASSWORD") or getpass.getpass(f"Password for {ssid}: "))
     where = f" via {via}" + (f" ({'USB' if ads[via]['usb'] else 'built-in'})" if via in ads else "")
     print(f"Connecting to {ssid}{where}…", flush=True)
 

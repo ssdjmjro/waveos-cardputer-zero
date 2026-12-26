@@ -3,8 +3,9 @@
 file manager (WAVE's "Files" replaces it). M5's own SSH app is shown again (WAVE 1.0-1.4 hid
 it; since 1.5 it lives in the home screen's M5Stack folder, next to M5's other apps). Later
 changes made in Settings are kept.
-As root: every user with a home. As a user (APPLaunch ExecStartPre): just that user."""
-import json, os, pwd
+As root: every user with a home. As a user (APPLaunch ExecStartPre): just that user.
+--undo (when WAVE is removed, or M5's home screen is chosen): M5's file manager shown again."""
+import json, os, pwd, sys
 
 MARK = "waveos_defaults"
 LEVEL = 3
@@ -18,7 +19,7 @@ def desktop_key(filename):
     return "app_desktop_" + "".join(c if c.isalnum() else "_" for c in filename) + f"_{h:08x}"
 
 
-def apply(pw):
+def apply(pw, undo=False):
     d = os.path.join(pw.pw_dir, ".config", "cardputerzero")
     p = os.path.join(d, "config.json")
     try:
@@ -28,13 +29,20 @@ def apply(pw):
     if not isinstance(cfg, dict):
         return
     level = cfg.get(MARK) if isinstance(cfg.get(MARK), int) else 0
-    if level >= LEVEL:
+    if undo:
+        if MARK not in cfg:
+            return
+        if cfg.get(desktop_key("files.desktop")) == 0:
+            del cfg[desktop_key("files.desktop")]     # the launcher's default: shown
+        del cfg[MARK]               # applied again if WAVE's home screen comes back
+    elif level >= LEVEL:
         return
-    if level < 2:
+    elif level < 2:
         cfg.setdefault(desktop_key("files.desktop"), 0)
-    if level < 3 and cfg.get("app_SSH") == 0:      # hidden by an older WAVE default
-        cfg["app_SSH"] = 1
-    cfg[MARK] = LEVEL
+    if not undo:
+        if level < 3 and cfg.get("app_SSH") == 0:  # hidden by an older WAVE default
+            cfg["app_SSH"] = 1
+        cfg[MARK] = LEVEL
     os.makedirs(d, exist_ok=True)
     with open(p + ".tmp", "w") as f:
         json.dump(cfg, f, indent=1)
@@ -44,9 +52,15 @@ def apply(pw):
             os.chown(path, pw.pw_uid, pw.pw_gid)
 
 
+UNDO = "--undo" in sys.argv[1:]
+try:                            # M5's home screen chosen (the WAVE OS app): M5's file manager stays
+    if not UNDO and open("/var/lib/waveos/home").read().strip() == "stock":
+        sys.exit(0)
+except OSError:
+    pass
 if os.getuid() == 0:
     for pw in pwd.getpwall():
         if 1000 <= pw.pw_uid < 60000 and os.path.isdir(pw.pw_dir):
-            apply(pw)
+            apply(pw, UNDO)
 else:
-    apply(pwd.getpwuid(os.getuid()))
+    apply(pwd.getpwuid(os.getuid()), UNDO)

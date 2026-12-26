@@ -13,3 +13,6 @@
 .venv/
 __pycache__/
 *.pyc
+/theme/out/
+# M5 Store source checkout and the old restyle patch (unused since 1.7.1: WAVE has its own Store)
+/store-app/

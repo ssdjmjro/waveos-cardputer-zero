@@ -4,10 +4,10 @@
 
 A remix of M5Stack's official CardputerZero OS: same Debian trixie base, same launcher
 services, same App Store (Store apps install and run exactly as before), with a monochrome
-WAVE look, a vertical-list home screen and seven prebuilt apps.
+WAVE look, a vertical-list home screen and ten prebuilt apps.
 
 **Look.** Black and white after the line-wave artwork, set in Inter, with a touch of colour:
-every app has its own accent (Terminal green, Files yellow, SSH blue, Python teal, IR orange,
+every app has its own accent (Terminal green, Files yellow, Camera lime, SSH blue, Python teal, IR orange,
 Claude clay, Gemini violet; other apps get one from a soft palette) for its line icon on a
 dark tile, which stays the same when the row is selected, and inside a WAVE app for the
 hairline under its title. The wave
@@ -15,7 +15,7 @@ sits in the middle of the screen behind the home list, the apps and the lock scr
 inverted text follows it pixel by pixel (the rows under the pill are drawn again in black ink
 inside it). Store apps' own colourful icons keep their colours.
 
-**Home screen.** A vertical list replaces the carousel: **WAVE OS** (Terminal, Files, SSH
+**Home screen.** A vertical list replaces the carousel: **WAVE OS** (Terminal, Files, Camera, SSH
 Hosts, Python IDE, IR, Claude Code, Gemini, then Settings and Store, then the **M5Stack**
 folder) and **DOWNLOADS** (apps you installed from the Store, in install order). The
 M5Stack folder holds all of M5's own apps (SSH, Python, Camera, Music, LoRa…): Enter opens
@@ -49,9 +49,21 @@ animate at up to 60 fps instead of 30.
    suggests the user `pi` with the password `pi`: type your own password there (if you keep
    it, SSH takes keys only until you change it, see below).
 
-Already running M5's image? `sudo apt install ./waveos-zero_<version>_arm64.deb` adds the WAVE
-apps, theme and home screen (Claude Code and Gemini are then installed from their apps).
-Removing the package restores the stock look and launcher.
+Already running M5's image? Install **WAVE OS** from the App Store (share code `WAVE`), or
+`sudo apt install ./wave_<version>_arm64.deb`. It adds the WAVE apps and keeps M5's home
+screen; switch to the WAVE home screen (and back) in WAVE **Settings > Software > Home screen**. Claude Code and
+Gemini are installed from their apps. Removing the package restores the stock look and launcher.
+
+Two packages since 1.7.0:
+
+| Package | What | Where |
+| --- | --- | --- |
+| `wave` | the apps, the theme and the WAVE home screen (off until chosen in Settings > Software) | App Store, releases |
+| `waveos-zero` | the image's system settings: the network hardening, SSH password guard, Wi-Fi country, `wave-update`, the WAVE boot pictures; turns the WAVE home on | the image, releases |
+
+The home screen switch is `/usr/lib/waveos/wave-home status | wave | stock` (root). It moves
+M5's launcher binary and the images it replaces aside with `dpkg-divert`, so M5's files come
+back byte for byte.
 
 ### Wi-Fi
 
@@ -66,14 +78,26 @@ why the last attempts failed. M5's image sets the Wi-Fi country to AE (United Ar
 on every device; WAVE follows your time zone instead until you pick one with
 `wave-wifi country XX`.
 
+### Quick starts and the Esc key
+
+WAVE apps open in well under a second: `wave-app` hands each start to a resident helper
+(`wave-app --daemon`, started with the launcher) that keeps Python, Pillow, the toolkit and
+every WAVE app's code loaded and starts the app as a copy of itself. Icons are drawn ahead
+when the package is built (`glyphs.bin`). Without the helper an app simply starts the old way.
+
+Holding **Esc** for 3 s closes any app, WAVE's or a Store app; while you hold it a *Hold Esc
+to close* pill shows the time left as a ring.
+
 ### Updating (keeps your data)
 
-A new WAVE OS release does not need the card flashed again: it is one package that replaces
+A new WAVE OS release does not need the card flashed again: its packages replace
 only WAVE's own files (apps, theme, home screen). Your files, Wi-Fi, accounts, settings and
 Store apps stay as they are. In Terminal:
 
 ```sh
 wave-update            # from 1.5.0 on: fetch the newest release, check its SHA-256, install it
+                       # (1.5/1.6 fetch only waveos-zero; from 1.7.0 on releases carry both
+                       #  packages: run `sudo apt install ./wave_*.deb ./waveos-zero_*.deb` once)
 ```
 
 From 1.3.0 (the first image), once:
@@ -128,11 +152,14 @@ A WAVE OS release built for that version brings the list home screen back.
 | --- | --- |
 | **Terminal** | Login shell with tabs, three text sizes (up to 64x14 characters), truecolor, 2000 lines of scrollback. **Fn+H** opens the WAVE menu: show any link on screen as a QR code, paste text typed on your phone, scroll back, text size, new tab. |
 | **Files** | A file manager for the card and USB drives. Places: Home, Downloads/Documents/Pictures, every mounted USB drive or card (with free space), and the whole system. In a folder: Enter opens (folders, text and code in a viewer, pictures fitted to the screen with zoom and next/previous), Esc goes up, Space marks several items, Tab opens the action menu, `/` filters by name. Shortcuts: **C** copy, **X** cut, **V** paste, **R** rename, **D** delete (asks first), **N** new folder, **I** info (size of a folder too), **H** hidden files, **S** sort (name, newest, largest), **T** a terminal in this folder. Text files open in nano from the viewer (**E**) or the menu, and `.sh`/`.py` files can run in a terminal. Replaces M5's file manager, which is hidden by default and can be turned back on in Settings. |
+| **Camera** | A fast, full-screen viewfinder and a real camera, in place of M5's camera app (which stays in the M5Stack folder). **Photo**: the sensor's full 8 MP (or 2 MP / 0.8 MP), 4:3, 16:9 or 1:1, self-timer (3 or 10 s, with beeps), bursts of 3–10, saved as JPEG with EXIF (date, exposure, ISO) to `~/Pictures/Camera`. **Video**: H.264 MP4 in 1080p, 720p or 480p on the hardware encoder, with sound from the microphone, to `~/Videos/Camera`. **Time-lapse**: a photo every 1–60 s, turned into an MP4 at the end (or kept as photos). **QR code**: reads QR codes and barcodes; joins a Wi-Fi network from its QR code, saves the text, or sends it to your phone. **Controls**: exposure ±3 EV, ISO 100–1600, shutter 1/2000 s to 4 s, white balance, looks (vivid, mono, noir, soft), 1–4× digital zoom, grid, live histogram, exposure readout, rotate/mirror. **Photos** (P): a gallery with thumbnails; photos zoom to 8× with a map of where you are, I shows the details, D deletes; videos play with sound (pause, ±5 s, ±30 s); **S** sends a photo or video to your phone over Wi-Fi (scan the QR; the page lists everything, videos stream). Keys: Enter shoots, ◀ ▶ mode, ▲ ▼ zoom, Tab settings, H help; in the viewfinder plain Z/C/F/X are the arrows. A USB webcam works too. The QR reader is `python3-zxing-cpp`: the app offers to install it the first time. |
 | **Python IDE** | Write and run Python on the device. Scripts live in `~/Python` (four examples to start). The editor highlights Python, numbers lines, keeps indentation (and indents after `:`), and has undo (Ctrl+Z), find (Ctrl+F, Ctrl+N), go to line (Ctrl+G), comment (Ctrl+/), delete/duplicate line (Ctrl+K/D). **Ctrl+R** (or F5) saves and runs the script in a terminal, `input()` included; the output stays until you press a key, and after an error the cursor jumps to the line the traceback points at. Also the Python shell (REPL) and *Install a package* (pip, for your user; installs pip first if needed). Files opens `.py` files here too. |
 | **SSH Hosts** | Saved hosts (also reads `~/.ssh/config`), quick connect, an add-host wizard, ed25519 key creation, the public key as a QR code or phone page, `ssh-copy-id`, and *This device*: its SSH server on/off, a password change, and its address as a QR code. M5's own SSH app is in the M5Stack folder. |
 | **IR** | **TV Off**: sweeps 700 power codes, most common first. **Universal remote**: TV, audio, projector, streaming, AC, fan and lights, where each button tries every known code; press Enter when it works to save that code. **Learn** any remote (protocol decoded, waveform shown). **Sniffer**: a live log of every IR signal nearby, which you can replay or save. **Library**: 9,000+ remotes from Flipper-IRDB. **Macros**: record button sequences with their timing. Remotes are Flipper Zero `.ir` files in `~/IR`. From SSH: `wave-ir list`, `wave-ir send "Living room TV" power`, `wave-ir macro "Movie night"`, `wave-ir tvoff`, `wave-ir learn`. |
 | **Claude Code** | Claude Code (native arm64 build, installed from Anthropic the first time you open the app) in a WAVE terminal: start in the last folder or a project, sign in by scanning the link QR with Fn+H and pasting the code back from your phone, optional API key, update. |
 | **Gemini** | Gemini CLI, set up the same way (sign-in QR, `GEMINI_API_KEY`, update). This is Google's terminal coding agent; *Antigravity* itself is a desktop IDE and doesn't run on a 320x170 device. |
+| **Settings** | WAVE's own settings, opening at once with the last known status: Wi-Fi (scan, signal bars, saved networks, hidden networks), Bluetooth, Display (brightness, screen-off time, the full desktop for HDMI/VNC on or off), Sound, Battery, Date & time (automatic time, time zone), Storage (usage, free up space), Users & security (device name, password, SSH), Software (WAVE OS updates, system packages, home screen), About and Power. M5's own Settings stays in the M5Stack folder. |
+| **Store** | The M5 App Store's catalogue in the WAVE look, through M5's own Store backend (same downloads, same installs): categories, Installed and Updates, type to search or enter a 4-letter share code, screenshots, install, update and remove with a progress bar. `wave-app store CODE` opens an app directly. M5's own Store stays in the M5Stack folder. |
 
 The theme replaces 73 launcher images: the colour icon tiles, the spaced WAVE wordmark, the
 wallpaper and boot logo, and a slim status bar. It's applied with `dpkg-divert`, so
@@ -142,10 +169,12 @@ removing the package restores the stock look.
 
 ```
 src/wavekit/   toolkit: framebuffer, raw evdev keyboard, theme, glyphs, widgets, terminal, IR, phone link
-src/waveapps/  terminal, ssh, ir, claude, gemini (aicli.py shared by the two AI apps)
-src/system/    first-run defaults, the launcher drop-in, the Node.js installer, the SSH password guard
+src/waveapps/  terminal, files, camera, ssh, python, ir, claude, gemini (aicli.py shared), settings, store, wave (home choice)
+src/system/    wave-home (home screen switch), first-run defaults, the launcher drop-in, the Node.js
+               installer, the SSH password guard
 theme/         make_theme.py (art/ -> launcher images, wallpapers, icons)
-tools/         build_irdb.py, build_pkg.py (-> dist/waveos-zero_*.deb), devrun.sh (run an app in the emulator)
+tools/         build_irdb.py, build_pkg.py (-> dist/wave_*.deb + dist/waveos-zero_*.deb), devrun.sh
+store/         the App Store listing: app-builder.json, icon, screenshots, PUBLISHING.md
 launcher/      waveos-launcher.patch + waveos-sdk.patch on APPLaunch launcher-v0.6.111, build_in_emu.sh
 fw/            build_fw.sh (-> out/waveos-zero-<date>.img.xz), provision.sh, finalize.sh, qcow2_stream.py,
                verify_image.py, flash.sh (write an image to a microSD card)
@@ -160,7 +189,7 @@ theme/stock-images/  the stock APPLaunch images the theme replaces (M5Stack, MIT
 python3 tools/build_irdb.py cache/irdb build/ir   # once (Flipper-IRDB tarball unpacked in cache/irdb)
 launcher/build_in_emu.sh                          # the list launcher (native build in the emulator,
                                                   #  started with --mem 3072; ~45 min)
-python3 tools/build_pkg.py                        # the .deb (arm64; also installable on a stock device)
+python3 tools/build_pkg.py                        # wave_*.deb (also on a stock device) + waveos-zero_*.deb
 fw/build_fw.sh                                    # the flashable image
 ```
 

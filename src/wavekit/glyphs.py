@@ -653,8 +653,131 @@ def _(g):
     g.circle(50, 82, 5, fill=True)
 
 
+ATLAS_SIZES = (10, 12, 14, 16, 18, 20, 24, 28, 32)
+_atlas = None
+
+
+def source_hash():
+    import hashlib
+    with open(__file__, "rb") as f:
+        return hashlib.sha1(f.read()).hexdigest()[:16]
+
+
+def _load_atlas():
+    """Every glyph drawn ahead in the usual sizes (glyphs.bin, made when the package is
+    built): drawing one from its vectors takes ~0.2 s on the device, reading it ~nothing.
+    Ignored if it was made from another version of this file."""
+    global _atlas
+    _atlas = {}
+    try:
+        import json, os, struct
+        from . import theme
+        with open(os.path.join(theme.SHARE, "glyphs.bin"), "rb") as f:
+            data = f.read()
+        n = struct.unpack_from("<I", data)[0]
+        head = json.loads(data[4:4 + n])
+        if head.get("source") != source_hash():
+            return
+        base = 4 + n
+        _atlas = {k: (data, base + off, px) for k, (off, px) in head["glyphs"].items()}
+    except Exception:
+        _atlas = {}
+
+
+def write_atlas(path):
+    import json, struct
+    index, blob = {}, bytearray()
+    for name in sorted(GLYPHS):
+        for px in ATLAS_SIZES:
+            g = G(px)
+            GLYPHS[name](g)
+            index[f"{name}/{px}"] = (len(blob), px)
+            blob += g.done().tobytes()
+    head = json.dumps({"source": source_hash(), "glyphs": index}).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<I", len(head)) + head + bytes(blob))
+    return len(index)
+
+
 @functools.lru_cache(512)
 def glyph_mask(name, px, stroke=8.0):
+    if stroke == 8.0:
+        if _atlas is None:
+            _load_atlas()
+        hit = _atlas.get(f"{name if name in GLYPHS else 'question'}/{px}")
+        if hit:
+            data, off, n = hit
+            return Image.frombytes("L", (n, n), bytes(data[off:off + n * n]))
     g = G(px, stroke)
     GLYPHS.get(name, GLYPHS["question"])(g)
     return g.done()
+
+
+# ---- WAVE Settings
+@glyph("bluetooth")
+def _(g):
+    g.line((30, 32), (70, 68), (50, 86), (50, 14), (70, 32), (30, 68))
+
+
+@glyph("battery")
+def _(g):
+    g.rect(12, 30, 80, 70, 10)
+    g.rect(82, 42, 90, 58, 3, fill=True)
+    g.rect(22, 40, 56, 60, 4, fill=True)
+
+
+@glyph("sun")
+def _(g):
+    g.circle(50, 50, 16)
+    for i in range(8):
+        a = math.radians(i * 45)
+        g.line((50 + 28 * math.cos(a), 50 + 28 * math.sin(a)), (50 + 40 * math.cos(a), 50 + 40 * math.sin(a)))
+
+
+@glyph("moon")
+def _(g):
+    g.circle(48, 52, 36, fill=True)
+    g.erase_circle(68, 36, 30)
+
+
+@glyph("lock")
+def _(g):
+    g.rect(20, 44, 80, 88, 10)
+    g.arc(50, 44, 20, 180, 360)
+    g.line((30, 44), (30, 40)); g.line((70, 44), (70, 40))
+    g.line((50, 60), (50, 72))
+
+
+@glyph("user")
+def _(g):
+    g.circle(50, 34, 18)
+    g.arc(50, 96, 38, 200, 340)
+
+
+@glyph("cpu")
+def _(g):
+    g.rect(24, 24, 76, 76, 8)
+    g.rect(38, 38, 62, 62, 4)
+    for t in (38, 50, 62):
+        g.line((t, 10), (t, 22)); g.line((t, 78), (t, 90)); g.line((10, t), (22, t)); g.line((78, t), (90, t))
+
+
+@glyph("globe")
+def _(g):
+    g.circle(50, 50, 38)
+    g.line((12, 50), (88, 50))
+    g.arc(50, 50, 38, 0, 360)
+    g.d.ellipse([*g.P(32, 12), *g.P(68, 88)], outline=255, width=g.w)
+
+
+@glyph("restart")
+def _(g):
+    g.arc(50, 52, 32, -30, 250)
+    g.poly((70, 12), (86, 30), (64, 36))
+
+
+@glyph("grid")
+def _(g):
+    for x in (14, 56):
+        for y in (14, 56):
+            g.rect(x, y, x + 30, y + 30, 7)

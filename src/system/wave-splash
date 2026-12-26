@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+"""wave-splash: the WAVE OS boot splash, the picture the LCD shows from power-on.
+
+  wave-splash status     "wave" or "stock"
+  wave-splash apply      show WAVE's splash                 (root)
+  wave-splash restore    put M5's splash back               (root)
+
+M5's image names a splash file in config.txt (splash_screen=...): a short script that sets the
+LCD up (SPI and I2C settings, the panel's init commands), sends a 170x320 picture row by row,
+then turns the panel on. apply keeps M5's file as <name>.stock, and writes the same script with
+WAVE's picture in place of M5's: every command but the pixels is copied from M5's file. A file
+that does not look like that (another panel, another layout) is left alone.
+"""
+import os
+import re
+import struct
+import sys
+
+BOOT = next((d for d in ("/boot/firmware", "/boot") if os.path.exists(os.path.join(d, "config.txt"))), None)
+PIXELS = "/usr/share/waveos/splash/waveos-splash.rgb565"
+MAGIC = b"SPLASH ASM"
+COLS, ROWS = 170, 320
+ROW = COLS * 2
+
+
+def splash_file():
+    if not BOOT:
+        return None
+    try:
+        with open(os.path.join(BOOT, "config.txt")) as f:
+            for line in f:
+                m = re.match(r"\s*splash_screen\s*=\s*(\S+)", line)
+                if m:
+                    return os.path.join(BOOT, os.path.basename(m.group(1)))
+    except OSError:
+        pass
+    return None
+
+
+def parse(data):
+    """(prefix, tail) around the picture, or None if this is not the layout we know."""
+    if not data.startswith(MAGIC):
+        return None
+    o = 17
+    try:
+        for _ in range(2):                        # the "SPI " and "I2C " settings sections
+            n = struct.unpack_from("<I", data, o + 4)[0]
+            o += 8 + n
+            if o < len(data) and data[o] in (0, 1) and data[o:o + 4] not in (b"I2C ", b"SPI "):
+                if data[o + 1:o + 5] in (b"I2C ", b"SPI "):
+                    o += 1                        # a one-byte separator between the sections
+        window = []
+        while o < len(data):
+            op = data[o]
+            if op == 0x10:
+                flags, n = struct.unpack_from("<HH", data, o + 1)
+                body = data[o + 5:o + 5 + n]
+                if flags == 0 and body[:1] == b"\x2c":
+                    break                        # memory write: the picture starts here
+                if flags == 0 and body[:1] in (b"\x2a", b"\x2b"):
+                    window.append(body)
+                o += 5 + n
+            elif op == 0x00:
+                o += 5
+            else:
+                return None
+        else:
+            return None
+        if window != [b"\x2a\x00\x23\x00\xcc", b"\x2b\x00\x00\x01\x3f"]:
+            return None                           # not the 170x320 window this picture is for
+        prefix, start = data[:o], o
+        got = 0
+        while o < len(data) and data[o] == 0x10:
+            flags, n = struct.unpack_from("<HH", data, o + 1)
+            if o != start and flags != 0x100:
+                break
+            got += n - (1 if o == start else 0)
+            o += 5 + n
+        if got != COLS * ROWS * 2:
+            return None
+        return prefix, data[o:]
+    except (struct.error, IndexError):
+        return None
+
+
+def build(prefix, tail, pixels):
+    out = bytearray(prefix)
+    for r in range(ROWS):
+        row = pixels[r * ROW:(r + 1) * ROW]
+        if r == 0:
+            out += struct.pack("<BHH", 0x10, 0, ROW + 1) + b"\x2c" + row
+        else:
+            out += struct.pack("<BHH", 0x10, 0x100, ROW) + row
+    return bytes(out + tail)
+
+
+def write(path, data):
+    tmp = path + ".new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    path = splash_file()
+    if cmd == "status":
+        print("wave" if path and os.path.exists(path + ".stock") else "stock")
+        return 0
+    if cmd not in ("apply", "restore"):
+        print(__doc__.strip().split("\n\n")[0], file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print(f"wave-splash: run as root (sudo wave-splash {cmd})", file=sys.stderr)
+        return 1
+    if not path or not (os.path.exists(path) or os.path.exists(path + ".stock")):
+        print("wave-splash: this system names no boot splash file; nothing to do")
+        return 0
+    stock = path + ".stock"
+    if cmd == "restore":
+        if os.path.exists(stock):
+            os.replace(stock, path)
+        return 0
+    with open(stock if os.path.exists(stock) else path, "rb") as f:
+        original = f.read()
+    parts = parse(original)
+    if not parts:
+        print("wave-splash: M5's splash file has a layout WAVE does not know; left as it is", file=sys.stderr)
+        return 3
+    with open(PIXELS, "rb") as f:
+        pixels = f.read()
+    if len(pixels) != COLS * ROWS * 2:
+        print("wave-splash: " + PIXELS + " is not a 170x320 picture", file=sys.stderr)
+        return 3
+    if not os.path.exists(stock):
+        write(stock, original)
+    write(path, build(parts[0], parts[1], pixels))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

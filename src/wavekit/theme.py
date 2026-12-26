@@ -32,11 +32,14 @@ RED = (255, 96, 88)
 ACCENTS = {
     "terminal": (98, 226, 140),    # green
     "files": (255, 201, 77),       # yellow
+    "camera": (186, 230, 80),      # lime
     "ssh": (86, 176, 255),         # blue
     "python": (79, 209, 197),      # teal
     "ir": (255, 156, 72),          # orange
     "claude": (232, 138, 100),     # clay
     "gemini": (160, 142, 255),     # violet
+    "settings": (200, 200, 208),   # silver
+    "store": (255, 96, 128),       # pink
 }
 ACCENT = TEXT
 
@@ -59,7 +62,23 @@ UI_FONTS = {
     "light": ["InterDisplay-Light.otf", "Inter-Light.otf", "Inter-Regular.otf", "DejaVuSans.ttf"],
     "mono": ["JetBrainsMono-Regular.ttf", "DejaVuSansMono.ttf"],
     "monob": ["JetBrainsMono-Bold.ttf", "DejaVuSansMono-Bold.ttf"],
+    # Chinese, Japanese and Korean text (Store app names, file names): Inter has none of it
+    "cjk": ["AlibabaPuHuiTi-3-55-Regular.ttf", "NotoSansCJK-Regular.ttc", "DroidSansFallbackFull.ttf",
+            "DejaVuSans.ttf"],
 }
+
+
+def has_cjk(s):
+    for ch in s:
+        o = ord(ch)
+        if 0x2E80 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF or 0xFF00 <= o <= 0xFFEF:
+            return True
+    return False
+
+
+def pick(kind, s):
+    """the font kind that can draw s"""
+    return "cjk" if kind not in ("mono", "monob", "cjk") and has_cjk(s) else kind
 
 
 @functools.lru_cache(None)
@@ -92,6 +111,10 @@ def font(kind="regular", size=12):
 
 @functools.lru_cache(4096)
 def text_w(fnt, s):
+    if has_cjk(s) and getattr(fnt, "size", None):          # measured as it will be drawn
+        cjk = font("cjk", fnt.size)
+        if cjk is not fnt:
+            fnt = cjk
     return int(fnt.getlength(s))
 
 
@@ -189,7 +212,7 @@ def drawable(fnt, s):
 def text_sprite(s, kind, size, anchor):
     """Rendered text as (alpha mask, dx, dy) relative to the anchor point; cached so a
     frame only pastes text instead of rasterising it again."""
-    fnt = font(kind, size)
+    fnt = font(pick(kind, s), size)
     s = drawable(fnt, s)
     x0, y0, x1, y1 = fnt.getbbox(s, anchor=anchor)
     m = Image.new("L", (max(x1 - x0, 1), max(y1 - y0, 1)), 0)
@@ -197,17 +220,36 @@ def text_sprite(s, kind, size, anchor):
     return m, x0, y0
 
 
+@functools.lru_cache(64)
+def _corner(r, ss=4):
+    """The top-left corner (r x r) of an anti-aliased rounded rectangle."""
+    m = Image.new("L", (r * ss * 2, r * ss * 2), 0)
+    ImageDraw.Draw(m).rounded_rectangle([0, 0, r * ss * 2 - 1, r * ss * 2 - 1], r * ss, fill=255)
+    return m.crop((0, 0, r * ss, r * ss)).resize((r, r), Image.LANCZOS)
+
+
 @functools.lru_cache(512)
 def rrect_mask(w, h, r, ss=4):
-    m = Image.new("L", (w * ss, h * ss), 0)
-    ImageDraw.Draw(m).rounded_rectangle([0, 0, w * ss - 1, h * ss - 1], r * ss, fill=255)
-    return m.resize((w, h), Image.LANCZOS)
+    """Anti-aliased rounded rectangle mask: a solid block with four ready-made corners (the
+    same picture as drawing it 4x larger and scaling down, at a small part of the cost)."""
+    r = max(0, min(int(r), w // 2, h // 2))
+    m = Image.new("L", (w, h), 255)
+    if r:
+        c = _corner(r, ss)
+        m.paste(c, (0, 0))
+        m.paste(c.transpose(Image.FLIP_LEFT_RIGHT), (w - r, 0))
+        m.paste(c.transpose(Image.FLIP_TOP_BOTTOM), (0, h - r))
+        m.paste(c.transpose(Image.ROTATE_180), (w - r, h - r))
+    return m
+
+
+def background(name=None):
+    """Full-screen app background: the chosen wave artwork, dimmed."""
+    return _background(name or current_wallpaper())   # the choice can change while apps run
 
 
 @functools.lru_cache(16)
-def background(name=None):
-    """Full-screen app background: the chosen wave artwork, dimmed."""
-    name = name or current_wallpaper()
+def _background(name):
     p = os.path.join(SHARE, "bg", f"{name}.png")
     if os.path.exists(p):
         return Image.open(p).convert("RGB")

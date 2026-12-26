@@ -82,9 +82,12 @@ def in_emulator():
 
 
 class PhoneLink:
-    def __init__(self, app, on_text, share=None, title="Phone link", port=8765, links=None):
+    def __init__(self, app, on_text, share=None, title="Phone link", port=8765, links=None, get_hook=None):
         self.app, self.on_text, self.share, self.title, self.port = app, on_text, share, title, port
         self.links = links
+        # get_hook(handler, parts) serves extra pages (parts = the path after the token);
+        # it returns True when it answered
+        self.get_hook = get_hook
         self.token = secrets.token_urlsafe(6)
         self.server = None
         self.last_use = time.time()
@@ -122,6 +125,19 @@ class PhoneLink:
                     sub = self._path_ok()
                     if sub is None:
                         return
+                    if link.get_hook:
+                        parts = self.path.split("?")[0].strip("/").split("/")[1:]
+                        try:
+                            if link.get_hook(self, parts):
+                                return
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                        except Exception as e:
+                            self._ok(f"error: {e}", "text/plain", 500)
+                            return
+                        if parts:
+                            self._ok("not found", "text/plain", 404)
+                            return
                     if sub == "share":
                         try:
                             txt = link.share() if link.share else ""
