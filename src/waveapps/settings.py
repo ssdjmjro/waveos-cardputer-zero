@@ -89,6 +89,14 @@ def launcher_config_set(key, value):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, LAUNCHER_CONFIG)
+    try:                                # the rename too, in case the power is switched off
+        fd = os.open(os.path.dirname(LAUNCHER_CONFIG), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def timezone():
@@ -872,6 +880,11 @@ class SoundMenu(ui.Menu):
 
     def mute(self):
         sh(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        _vol, muted = volume()
+        try:                            # the launcher puts mute back after a reboot
+            launcher_config_set("mute", 1 if muted else 0)
+        except OSError:
+            pass
         self.on_show()
 
     def test(self):

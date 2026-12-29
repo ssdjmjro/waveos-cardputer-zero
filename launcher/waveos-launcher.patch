@@ -14,6 +14,167 @@ index a2a2f0e..81dd8cb 100644
  
      SRCS = [
          os.path.join(radiolib, "src", "Hal.cpp"),
+diff --git a/ext_components/cp0_lvgl/src/commount.cpp b/ext_components/cp0_lvgl/src/commount.cpp
+index b0810ad..42606bb 100644
+--- a/ext_components/cp0_lvgl/src/commount.cpp
++++ b/ext_components/cp0_lvgl/src/commount.cpp
+@@ -16,11 +16,14 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdarg>
+ #include <cstdio>
++#include <ctime>
+ #include <cstdlib>
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <sys/stat.h>
+ 
+ #define def_hal_fun(arg, name) eventpp::CallbackList<arg> name;
+ #include "signal_register_plan.h"
+@@ -152,7 +155,7 @@ static int config_get_int(const char *key, int default_val)
+ // Retries run off the init thread: the display must not wait on the sound card.
+ //
+ // The worker is joinable. A launcher restart can install a new audio backend
+-// while an old restore is still inside its 20 s window, and that old worker
++// while an old restore is still inside its window, and that old worker
+ // must not write the volume it captured over the new session.
+ namespace {
+ 
+@@ -208,13 +211,85 @@ struct SavedVolumeRestore
+         return stop;
+     }
+ 
++    // WAVE OS: what the boot restore did, for when the sound comes back wrong
++    // (~/.cache/waveos/sound-restore.txt, the last few restores)
++    static void log_line(const char *fmt, ...)
++    {
++        const char *home = std::getenv("HOME");
++        if (!home || !home[0]) return;
++        const std::string path = std::string(home) + "/.cache/waveos/sound-restore.txt";
++        FILE *f = std::fopen(path.c_str(), "a");
++        if (!f) return;
++        std::va_list ap;
++        va_start(ap, fmt);
++        std::vfprintf(f, fmt, ap);
++        va_end(ap);
++        std::fputc('\n', f);
++        std::fclose(f);
++    }
++
++    static void trim_log()
++    {
++        const char *home = std::getenv("HOME");
++        if (!home || !home[0]) return;
++        ::mkdir((std::string(home) + "/.cache").c_str(), 0755);
++        ::mkdir((std::string(home) + "/.cache/waveos").c_str(), 0755);
++        const std::string path = std::string(home) + "/.cache/waveos/sound-restore.txt";
++        FILE *f = std::fopen(path.c_str(), "r");
++        if (!f) return;
++        std::fseek(f, 0, SEEK_END);
++        const long size = std::ftell(f);
++        std::fclose(f);
++        if (size > 32 * 1024) std::remove(path.c_str());
++    }
++
++    // Mute is saved by the launcher's mute toggle and WAVE Settings ("mute": 0/1);
++    // put it back once the speaker sink is there.
++    static void restore_mute(long ms)
++    {
++        const int want = config_get_int("mute", -1);
++        if (want != 0 && want != 1) return;
++        int now = -1;
++        cp0::signal::invoke_noexcept([&] {
++            cp0_signal_audio_api({"MuteRead"}, [&](int code, std::string data) {
++                int parsed = 0;
++                if (code == 0 && cp0_integer_codec::parse_int(data, parsed)) now = parsed;
++            });
++        });
++        if (now < 0 || now == want) {
++            log_line("  %6ld ms  mute %d (already)", ms, now);
++            return;
++        }
++        cp0::signal::invoke_noexcept([&] {
++            cp0_signal_audio_api({"MuteToggle"}, nullptr);
++        });
++        log_line("  %6ld ms  mute %d -> %d", ms, now, want);
++    }
++
+     void run(int volume)
+     {
+         using clock = std::chrono::steady_clock;
+-        const auto deadline = clock::now() + std::chrono::seconds(20);
++        const auto t0 = clock::now();
++        // 20 s in M5's launcher: a slow boot can bring the speaker up later than that, and
++        // then the volume stayed at WirePlumber's default. Keep trying for two minutes.
++        const auto deadline = t0 + std::chrono::seconds(120);
+         const auto settle = std::chrono::seconds(2);
++        auto ms = [&] {
++            return static_cast<long>(
++                std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
++        };
+         Cp0VolumeRestoreStep state;
+         state.target = volume;
++        std::string seen;
++        int writes = 0;
++        bool hardware = false;
++        trim_log();
++        {
++            const std::time_t wall = std::time(nullptr);
++            char when[32] = "";
++            std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", std::localtime(&wall));
++            log_line("%s  restore volume %d, mute %d", when, volume, config_get_int("mute", -1));
++        }
+ 
+         while (clock::now() < deadline) {
+             {
+@@ -230,10 +305,15 @@ struct SavedVolumeRestore
+                         sink = std::move(data);
+                 });
+             });
++            if (sink != seen) {
++                log_line("  %6ld ms  sink %s", ms(), sink.empty() ? "(none)" : sink.c_str());
++                seen = sink;
++            }
+ 
+             const int saved = config_get_int("volume", state.target);
+             int current = -1;
+             if (Cp0AudioMixerControl::is_hardware_sink_name(sink.c_str())) {
++                hardware = true;
+                 cp0::signal::invoke_noexcept([&] {
+                     cp0_signal_audio_api({"VolumeRead"}, [&](int code, std::string data) {
+                         int parsed = 0;
+@@ -245,17 +325,28 @@ struct SavedVolumeRestore
+ 
+             state = cp0_volume_restore_step(state, sink.c_str(), saved, current,
+                                              clock::now(), settle);
+-            if (state.action == Cp0VolumeRestoreStep::Action::Done)
++            if (state.action == Cp0VolumeRestoreStep::Action::Done) {
++                log_line("  %6ld ms  volume %d held (%d write%s)", ms(), state.target, writes,
++                         writes == 1 ? "" : "s");
++                restore_mute(ms());
+                 return;
++            }
+             if (state.action == Cp0VolumeRestoreStep::Action::Write) {
+                 const std::string written = std::to_string(state.target);
+                 cp0::signal::invoke_noexcept([&] {
+                     cp0_signal_audio_api({"VolumeWrite", written}, nullptr);
+                 });
++                ++writes;
++                if (writes <= 5)
++                    log_line("  %6ld ms  volume %d -> %d", ms(), current, state.target);
+             }
+             if (wait_for_next_pass())
+                 return;
+         }
++        log_line("  %6ld ms  gave up: %s", ms(),
++                 hardware ? "the volume kept changing" : "no speaker sink appeared");
++        if (hardware)
++            restore_mute(ms());
+     }
+ };
+ 
 diff --git a/ext_components/cp0_lvgl/src/cp0/cp0_esc_hold_art.h b/ext_components/cp0_lvgl/src/cp0/cp0_esc_hold_art.h
 new file mode 100644
 index 0000000..2945c1e
@@ -2242,7 +2403,7 @@ index 1b7509b..61a30f7 100644
      EscUiWatchdog esc_ui_watchdog_;
      LauncherPageLifecycleModel page_lifecycle_;
 diff --git a/projects/APPLaunch/main/ui/launcher_media_controls.cpp b/projects/APPLaunch/main/ui/launcher_media_controls.cpp
-index 46e1b99..57731f8 100644
+index 46e1b99..fb5c6cc 100644
 --- a/projects/APPLaunch/main/ui/launcher_media_controls.cpp
 +++ b/projects/APPLaunch/main/ui/launcher_media_controls.cpp
 @@ -304,6 +304,12 @@ void stop_volume_cache()
@@ -2258,6 +2419,26 @@ index 46e1b99..57731f8 100644
  void update_cached_volume(int percent)
  {
      g_cached_volume.store(LauncherMediaControlsModel::clamp_percent(percent));
+@@ -339,14 +345,19 @@ bool toggle_mute()
+ {
+     const bool previous = model.muted();
+     bool muted = previous;
++    bool toggled = false;
+     cp0_signal_audio_api({"MuteToggle"}, [&](int code, std::string data) {
+         int parsed = 0;
+         if (code == 0 && LauncherMediaControlsModel::parse_int(data, parsed) &&
+             (parsed == 0 || parsed == 1)) {
+             muted = parsed != 0;
+             model.set_mute(muted);
++            toggled = true;
+         }
+     });
++    // WAVE OS: remember mute like the volume, so the boot restore puts it back too
++    // (always: the cached state can be stale after the boot restore changed it)
++    if (toggled) (void)write_config_int("mute", muted ? 1 : 0, previous ? 1 : 0);
+     return muted;
+ }
+ 
 diff --git a/projects/APPLaunch/main/ui/launcher_media_controls.h b/projects/APPLaunch/main/ui/launcher_media_controls.h
 index ae2e0d1..74d8586 100644
 --- a/projects/APPLaunch/main/ui/launcher_media_controls.h
