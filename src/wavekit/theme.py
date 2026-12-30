@@ -40,6 +40,7 @@ ACCENTS = {
     "antigravity": (140, 158, 255),  # periwinkle
     "settings": (200, 200, 208),   # silver
     "store": (255, 96, 128),       # pink
+    "toolbox": (206, 134, 255),    # violet
 }
 ACCENT = TEXT
 

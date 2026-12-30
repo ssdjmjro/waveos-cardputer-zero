@@ -3,8 +3,8 @@ rename and delete files.
 
 Places (Home, USB drives and SD cards, the whole system) open folder lists. In a list:
 Enter opens, Esc goes back up, Space marks several items, Tab opens the action menu, "/"
-filters by name, and single letters are shortcuts (C copy, X cut, V paste, R rename,
-D delete, N new folder, I info, H hidden files, S sort, T terminal here).
+filters by name, and single letters are shortcuts ("?" lists them): M moves to a folder
+picked from a list, D puts in the trash, U takes the last step back.
 """
 import grp, json, os, pwd, shutil, stat, threading, time
 
@@ -12,6 +12,7 @@ from PIL import Image
 
 from wavekit import theme as T, ui
 from wavekit.term import Session, TermScreen
+from waveapps import fileops as ops
 
 PREFS = os.path.expanduser("~/.config/waveos/files.json")
 W, H = ui.W, ui.H
@@ -142,12 +143,16 @@ def tree_size(path, limit=200000):
 
 
 def why(e):
+    if isinstance(e, ops.Stopped):
+        return "Stopped"
     if isinstance(e, PermissionError):
         return "Permission denied"
     if isinstance(e, FileExistsError):
         return "Something with that name is already there"
     if isinstance(e, FileNotFoundError):
         return "It is gone (moved or deleted)"
+    if getattr(e, "errno", None) == 28 and "eeds" in (e.strerror or ""):
+        return e.strerror                       # says how much is missing
     if getattr(e, "errno", None) == 28:
         return "The disk is full"
     if getattr(e, "errno", None) == 30:
@@ -238,6 +243,36 @@ class Work(ui.Screen):
         f = T.font("regular", 11)
         c.text((W // 2, H // 2 + 10), T.ellipsize(f, self.status or "Working…", W - 30), "regular", 11,
                T.DIM, "mm")
+
+
+class Transfer(Work):
+    """Work on many bytes: a bar, and Esc stops it. fn gets a Meter."""
+    hints = (("Esc", "Stop"),)
+    tick = 0.2
+
+    def __init__(self, title, fn, done, icon="files"):
+        self.meter = ops.Meter()
+        super().__init__(title, lambda _: fn(self.meter), done, icon)
+
+    def on_key(self, k):
+        if k.is_("esc", "backspace"):
+            self.meter.stop = True
+
+    def draw(self, c):
+        m = self.meter
+        self.status = "Stopping…" if m.stop else m.name
+        super().draw(c)
+        if m.total:
+            part, t = min(1.0, m.done / m.total), time.time() - self.started
+            c.rect((30, H // 2 + 28, W - 30, H // 2 + 34), 3, fill=T.PANEL2)
+            if part > 0.02:
+                c.rect((30, H // 2 + 28, 30 + int((W - 60) * part), H // 2 + 34), 3, fill=T.ACCENT)
+            c.text((30, H // 2 + 38), f"{human(m.done)} of {human(m.total)}", "regular", 10, T.DIM)
+            if t > 3 and part > 0.01:
+                left = t * (1 - part) / part
+                c.text((W - 30, H // 2 + 38), f"{int(left // 60)} min left" if left >= 90 else f"{int(left)} s left",
+                       "regular", 10, T.DIM, "ra")
+        c.footer(self.hints)
 
 
 # ---------------------------------------------------------------- viewers
@@ -385,6 +420,12 @@ class ImageView(ui.Screen):
 
 
 def edit_file(app, path, after=None):
+    from waveapps.editor import open_editor
+    open_editor(app, path, after)
+
+
+def edit_in_terminal(app, path, after=None):
+    """nano, for files too big for WAVE's own editor."""
     ed = editor()
     if not ed:
         app.toast("No text editor installed")
@@ -414,16 +455,130 @@ def is_text(path):
         return e.start > len(head) - 4          # cut in the middle of a character at the end
 
 
+KEYS = (("Move to a folder", "M"), ("Copy to a folder", "O"), ("Undo", "U"), ("Mark one", "Space"),
+        ("Mark from there up to here", "L"), ("Mark all, or clear", "A"), ("Put in the trash", "D"),
+        ("Rename (all marked ones)", "R"), ("Filter this folder", "/"), ("Find in here and below", "F"),
+        ("Go to a path", "G"), ("Copy, cut, paste", "C  X  V"), ("Zip", "Z"), ("New folder", "N"), ("Info", "I"),
+        ("Hidden files", "H"), ("Sort", "S"), ("Terminal here", "T"))
+
+
+class Keys(ui.Menu):
+    row_h = 21
+    hints = (("Esc", "Back"),)
+
+    def __init__(self):
+        super().__init__("Keys in Files", [ui.MenuItem(what, None, right=k) for what, k in KEYS], icon="keyboard")
+
+
+class Found(ui.Menu):
+    """Files and folders with q in their name, in this folder and below."""
+    row_h = 30
+    MOST = 200
+
+    def __init__(self, top, q):
+        super().__init__(f"“{q}”", [], icon="search", empty="Looking…")
+        self.path, self.q, self.gone, self.started = top, q.casefold(), False, False
+
+    def on_show(self):
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self.look, daemon=True).start()
+
+    def look(self):
+        hits, shown = [], time.monotonic()
+        for at, dirs, names in os.walk(self.path, onerror=lambda e: None):
+            if self.gone:
+                return
+            if not PREF.get("hidden"):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                names = [n for n in names if not n.startswith(".")]
+            if at in ("/proc", "/sys"):
+                dirs[:] = []
+                continue
+            hits += [(os.path.join(at, n), n in dirs) for n in dirs + names if self.q in n.casefold()]
+            if time.monotonic() - shown > 0.5 and hits:
+                shown = time.monotonic()
+                self.app.call_soon(lambda h=hits[:self.MOST]: self.show(h))
+            if len(hits) >= self.MOST:
+                break
+        self.app.call_soon(lambda: self.show(hits[:self.MOST], True))
+
+    def show(self, hits, end=False):
+        self.empty = "Nothing found" if end else "Looking…"
+        self.set_items([ui.MenuItem(os.path.basename(p), (lambda p=p: self.app.push(Folder(os.path.dirname(p), focus=p))),
+                                    kind_of(os.path.basename(p), d)[0], sub=title_for(os.path.dirname(p), 250))
+                        for p, d in hits])
+
+    def extra_key(self, k):
+        if k.is_("esc", "backspace"):
+            self.gone = True
+        return False
+
+
+class Trash(ui.Menu):
+    hints = (("⏎", "Put back"), ("D", "Delete for good"), ("E", "Empty all"), ("Esc", "Back"))
+
+    def __init__(self):
+        super().__init__("Trash", [], icon="trash", empty="The trash is empty")
+
+    def on_show(self):
+        self.set_items([ui.MenuItem(os.path.basename(was), (lambda d=dst, w=was: self.back(d, w)),
+                                    kind_of(was, os.path.isdir(dst))[0], data=dst,
+                                    sub=f"from {title_for(os.path.dirname(was), 180)}  ·  {when.replace('T', ' ')[:16]}")
+                        for dst, was, when in ops.trashed(mounts())])
+
+    def back(self, dst, was):
+        try:
+            ops.restore(dst, was)
+            self.app.toast(f"Back in {title_for(os.path.dirname(was), 150)}", 2.5)
+        except OSError as e:
+            self.app.toast(why(e), 3)
+        self.on_show()
+
+    def purge(self, which, what):
+        def go():
+            def done(err):
+                self.app.toast(why(err) if err else "Deleted")
+            self.app.push(Work("Deleting", lambda p: [ops.purge(d) for d in which], done, "trash"))
+        self.app.push(ui.Confirm("Delete for good", f"Delete {what}? This can't be undone.", go, yes="Delete",
+                                 icon="trash", danger=True))
+
+    def extra_key(self, k):
+        if not self.items or k.ctrl:
+            return False
+        if k.char in ("d", "D") or k.is_("delete"):
+            it = self.items[self.sel]
+            self.purge([it.data], f'"{it.label}"')
+        elif k.char in ("e", "E"):
+            self.purge([it.data for it in self.items], f"all {len(self.items)} items in the trash")
+        else:
+            return False
+        return True
+
+
+def draw_filter(c, q, n):
+    """What is being searched for, in place of the key hints."""
+    y = H - ui.FOOTER
+    c.img.paste((10, 10, 11), (0, y, W, H))
+    c.icon("search", 6, y + 2, 10, color=T.DIM)
+    c.text((20, y + 1), q or "type to filter", "medium", 10, T.TEXT if q else T.FAINT)
+    if q:
+        cx = 20 + T.text_w(T.font("medium", 10), q) + 1
+        if int(time.time() * 2) % 2 == 0:
+            c.rect((cx, y + 2, cx + 1, y + 12), 0, fill=T.ACCENT)
+    c.text((W - 7, y + 1), f"{n} match{'es' if n != 1 else ''}  ·  Esc", "medium", 9, T.DIM, "ra")
+
+
 # ---------------------------------------------------------------- the folder list
 class Folder(ui.Menu):
     row_h = 25
-    hints = (("⏎", "Open"), ("Tab", "Menu"), ("Spc", "Mark"), ("/", "Find"), ("Esc", "Up"))
+    hints = (("⏎", "Open"), ("M", "Move"), ("Spc", "Mark"), ("U", "Undo"), ("Tab", "Menu"), ("?", "Keys"))
 
     def __init__(self, path, focus=None):
         super().__init__(title_for(path), [], icon="folder", empty="Empty folder")
         self.path = path
         self.query = None                 # None: not filtering; "" or text: filtering
-        self.marked = set()
+        self.marked, self.last_mark = set(), None
         self.focus = focus
         self.entries, self.error = [], None
 
@@ -510,6 +665,9 @@ class Folder(ui.Menu):
             self.app.push(ImageView(pics, pics.index(e["path"]) if e["path"] in pics else 0))
         elif glyph in ("doc", "code") or (glyph == "file" and is_text(e["path"])):
             self.app.push(TextView(e["path"]))
+        elif ops.stem(e["name"]):
+            self.app.push(ui.Confirm("Unpack", f'Unpack "{e["name"]}" into a new folder here?',
+                                     lambda: self.unpack(e), yes="Unpack", icon="archive"))
         else:
             info(self.app, e["path"])
 
@@ -536,7 +694,14 @@ class Folder(ui.Menu):
             cur = self.current()
             if cur:
                 self.marked ^= {cur["path"]}
+                self.last_mark = cur["path"]
                 self.sel = min(self.sel + 1, len(self.items) - 1)
+            return True
+        if k.shift and k.is_("up", "down") and self.items:      # like Shift+arrows on a computer
+            self.marked.add(self.current()["path"])
+            self.sel = max(0, min(self.sel + (1 if k.name == "down" else -1), len(self.items) - 1))
+            self.marked.add(self.current()["path"])
+            self.last_mark = self.current()["path"]
             return True
         if k.is_("esc", "backspace"):
             if self.marked:
@@ -559,13 +724,17 @@ class Folder(ui.Menu):
             return False
         act = {"c": self.copy, "x": self.cut, "v": self.paste, "r": self.rename, "d": self.delete,
                "n": self.new_folder, "i": lambda: self.current() and info(self.app, self.current()["path"]),
-               "h": self.toggle_hidden, "s": self.cycle_sort, "t": self.terminal}.get(k.char.lower())
+               "h": self.toggle_hidden, "s": self.cycle_sort, "t": self.terminal,
+               "m": lambda: self.send_to("cut"), "o": lambda: self.send_to("copy"), "u": self.undo,
+               "a": self.mark_all, "l": self.mark_to_here, "f": self.find_below, "g": self.go_to,
+               "z": self.zip, "?": lambda: self.app.push(Keys())}.get(k.char.lower())
         if act:
             act()
             return True
         return False
 
     def actions(self):
+        from waveapps import drives, organize
         cur, marked = self.current(), len(self.marked)
         what = f"{marked} marked" if marked else (cur["name"] if cur else os.path.basename(self.path) or "/")
         items = []
@@ -578,22 +747,42 @@ class Folder(ui.Menu):
                 add("Edit", lambda: edit_file(self.app, cur["path"], after=self.reload), "edit")
             if not cur["dir"] and cur["name"].endswith(".py"):
                 add("Open in Python IDE", lambda: self.python_ide(cur["path"]), "python")
+            if not cur["dir"] and drives.IMAGE.search(cur["name"]):
+                add("Flash to a USB drive", lambda: drives.Flash(self.app, image=cur["path"]).next(), "bolt")
             if not cur["dir"] and cur["name"].endswith((".sh", ".py")):
                 add("Run in Terminal", lambda: self.run_script(cur["path"]), "play")
+            if ops.stem(cur["name"]) and not cur["dir"]:
+                add("Unpack here", lambda: self.unpack(cur), "archive")
+            if cur["name"].lower().endswith(".deb"):
+                add("Install this app", lambda: self.install(cur["path"]), "download")
+        if cur:
+            add("Move to…", lambda: self.send_to("cut"), "send", "M")
+            add("Copy to…", lambda: self.send_to("copy"), "copy", "O")
+        last = ops.last_undo()
+        if last:
+            add({"move": "Undo the move", "copy": "Undo the copy", "trash": "Undo the delete",
+                 "rename": "Undo the rename"}.get(last["op"], "Undo"), self.undo, "back", "U")
         if cur:
             add("Copy", self.copy, "copy", "C")
             add("Cut", self.cut, "cut", "X")
         if CLIP["paths"]:
             n = len(CLIP["paths"])
             add(f"Paste {n} item{'s' if n > 1 else ''} here", self.paste, "paste", "V")
-        if cur and not marked:
-            add("Rename", self.rename, "edit", "R")
         if cur:
-            add("Delete", self.delete, "trash", "D")
+            add(f"Rename {marked} together" if marked > 1 else "Rename", self.rename, "edit", "R")
+            add("Move to trash", self.delete, "trash", "D")
+            add("Zip", self.zip, "archive", "Z")
+            add("Delete for good", self.delete_forever, "trash")
+        add("Mark all" if not marked else "Clear marks", self.mark_all, "check", "A")
+        add("Find in here and below", self.find_below, "search", "F")
+        add("Go to a path", self.go_to, "right", "G")
+        pinned = self.path in PREF.get("pins", [])
+        add("Unpin this folder" if pinned else "Pin this folder to the start", self.pin, "star")
         add("New folder", self.new_folder, "plus", "N")
         add("New text file", self.new_file, "doc")
         if cur and not marked:
             add("Info", lambda: info(self.app, cur["path"]), "info", "I")
+        add("Organize this folder", lambda: organize.organize(self.app, self.path), "grid")
         add("Terminal here", self.terminal, "terminal", "T")
         add("Hidden files: " + ("shown" if PREF.get("hidden") else "hidden"), self.toggle_hidden, "eye", "H")
         add("Sort: " + {"name": "by name", "date": "newest first", "size": "largest first"}[PREF.get("sort", "name")],
@@ -623,41 +812,111 @@ class Folder(ui.Menu):
         if not srcs:
             self.app.toast("Nothing to paste: copy (C) or cut (X) first")
             return
+        self.transfer(srcs, op, dest)
+
+    def transfer(self, srcs, op, dest):
+        """Copy or move into dest; one step for U to take back."""
         for s in srcs:
             if dest == s or dest.startswith(s.rstrip("/") + "/"):
                 self.app.toast("Can't put a folder inside itself")
                 return
-        last = []
+        if op == "cut":
+            srcs = [s for s in srcs if os.path.dirname(s.rstrip("/")) != dest]
+            if not srcs:
+                self.app.toast("Already in that folder")
+                return
+        pairs = []
 
-        def work(progress):
-            for i, s in enumerate(srcs):
-                name = os.path.basename(s.rstrip("/")) or s
-                progress(f"{'Copying' if op == 'copy' else 'Moving'} {name}"
-                         f"{f' ({i + 1}/{len(srcs)})' if len(srcs) > 1 else ''}")
-                if op == "cut" and os.path.dirname(s.rstrip("/")) == dest:
-                    last.append(s)                       # already here
-                    continue
-                target = unique_dest(dest, name)
-                if op == "copy":
-                    if os.path.isdir(s) and not os.path.islink(s):
-                        shutil.copytree(s, target, symlinks=True)
-                    else:
-                        shutil.copy2(s, target, follow_symlinks=False)
-                else:
-                    shutil.move(s, target)
-                last.append(target)
+        def work(m):
+            try:
+                ops.weigh(srcs, dest, m, op == "cut")
+                for s in srcs:
+                    m.name = os.path.basename(s.rstrip("/"))
+                    target = unique_dest(dest, m.name)
+                    (ops.copy if op == "copy" else ops.move)(s, target, m)
+                    pairs.append((s, target))
+            finally:
+                ops.note("copy" if op == "copy" else "move", pairs)
 
         def done(err):
-            if op == "cut" and not err:
-                CLIP["op"], CLIP["paths"] = None, []
-            self.reload(focus=last[-1] if last else None)
-            if err:
-                self.app.toast(why(err), 3)
+            moved = {a for a, _ in pairs}
+            if op == "cut":
+                CLIP["paths"] = [p for p in CLIP["paths"] if p not in moved]
+                self.marked -= moved
             else:
-                self.app.toast(f"{'Copied' if op == 'copy' else 'Moved'} {len(last)} item{'s' if len(last) != 1 else ''}")
-        self.app.push(Work("Copying" if op == "copy" else "Moving", work, done, "paste"))
+                self.marked.clear()
+            self.reload(focus=pairs[-1][1] if pairs and dest == self.path else None)
+            verb, n = "Copied" if op == "copy" else "Moved", len(pairs)
+            said = f"{verb} {n if n != 1 else os.path.basename(pairs[0][1])} to {os.path.basename(dest) or '/'} · U undoes"
+            if err:
+                self.app.toast(why(err) + (f" ({n} of {len(srcs)} done)" if n else ""), 3)
+            else:
+                self.app.toast(said, 2.5)
+        self.app.push(Transfer("Copying" if op == "copy" else "Moving", work, done, "paste"))
+
+    def send_to(self, op):
+        """Pick the folder from a list; you stay where you are."""
+        srcs = [e["path"] for e in self.targets()]
+        if not srcs:
+            return
+
+        def chosen(dest):
+            PREF["dests"] = [dest] + [d for d in PREF.get("dests", []) if d != dest][:3]
+            save_prefs(PREF)
+            self.transfer(srcs, op, dest)
+        n = len(srcs)
+        what = f"{n} items" if n > 1 else os.path.basename(srcs[0])
+        self.app.push(PickPlaces(chosen, True, verb="Copy here" if op == "copy" else "Move here", near=self.path,
+                                 title=("Copy " if op == "copy" else "Move ") + what, skip=srcs))
+
+    def undo(self):
+        last = ops.last_undo()
+        if not last:
+            self.app.toast("Nothing to undo")
+            return
+        res = []
+
+        def done(err):
+            self.reload()
+            if err or not res[0]:
+                self.app.toast(why(err) if err else "Nothing to undo", 3)
+                return
+            op, back, left = res[0]
+            self.app.toast({"copy": f"{back} cop{'y' if back == 1 else 'ies'} put in the trash"}.get(
+                op, f"Put back {back} item{'s' if back != 1 else ''}") + (f", {left} could not be" if left else ""), 2.5)
+        self.app.push(Transfer("Undoing", lambda m: res.append(ops.undo(m)), done, "back"))
 
     def delete(self):
+        """Into the trash: no question, because U or the trash brings it back."""
+        t = self.targets()
+        if not t:
+            return
+        if any(ops.in_trash(e["path"]) for e in t):
+            self.delete_forever()
+            return
+        pairs = []
+
+        def work(progress):
+            try:
+                for e in t:
+                    progress(e["name"])
+                    pairs.append((e["path"], ops.trash(e["path"])))
+            finally:
+                ops.note("trash", pairs)
+
+        def done(err):
+            self.marked.clear()
+            gone = {a for a, _ in pairs}
+            CLIP["paths"] = [p for p in CLIP["paths"] if p not in gone]
+            self.reload()
+            n = len(pairs)
+            if err:
+                self.app.toast(f"Not in the trash: {why(err)}", 3)
+            else:
+                self.app.toast(f"{t[0]['name'] if n == 1 else f'{n} items'} in the trash · U undoes", 2.5)
+        self.app.push(Work("To the trash", work, done, "trash"))
+
+    def delete_forever(self):
         t = self.targets()
         if not t:
             return
@@ -668,10 +927,7 @@ class Folder(ui.Menu):
             def work(progress):
                 for e in t:
                     progress(f"Deleting {e['name']}")
-                    if e["dir"] and not e["link"]:
-                        shutil.rmtree(e["path"])
-                    else:
-                        os.remove(e["path"])
+                    ops.remove(e["path"])
 
             def done(err):
                 gone = {e["path"] for e in t}
@@ -680,11 +936,111 @@ class Folder(ui.Menu):
                 self.reload()
                 self.app.toast(why(err) if err else "Deleted", 3 if err else 1.8)
             self.app.push(Work("Deleting", work, done, "trash"))
-        self.app.push(ui.Confirm("Delete", f"Delete {what}{inside}? This can't be undone.", go,
+        self.app.push(ui.Confirm("Delete for good", f"Delete {what}{inside}? This can't be undone.", go,
                                  yes="Delete", icon="trash", danger=True))
 
+    def mark_all(self):
+        shown = {it.data["path"] for it in self.items}
+        self.marked = set() if self.marked else shown
+        self.invalidate()
+
+    def mark_to_here(self):
+        """Everything from the last mark to the highlighted item, like Shift+click."""
+        at = [i for i, it in enumerate(self.items) if it.data["path"] == self.last_mark]
+        if not at:
+            self.app.toast("Mark the first one with Space, then go to the last and press L", 3)
+            return
+        a, b = sorted((at[0], self.sel))
+        self.marked |= {it.data["path"] for it in self.items[a:b + 1]}
+        self.invalidate()
+
+    def find_below(self):
+        self.app.push(ui.TextInput("Find", f"Part of the name, in {title_for(self.path, 150)}", "",
+                                   lambda q: q.strip() and self.app.push(Found(self.path, q.strip())), icon="search"))
+
+    def go_to(self):
+        def go(v):
+            p = os.path.abspath(os.path.expanduser(v.strip()))
+            if os.path.isdir(p):
+                self.app.push(Folder(p))
+            elif os.path.exists(p):
+                self.app.push(Folder(os.path.dirname(p), focus=p))
+            else:
+                self.app.toast("No such folder or file")
+        self.app.push(ui.TextInput("Go to", "Path, like ~/Music or /etc", pretty(self.path), go, icon="right",
+                                   help="Ctrl+U clears the line"))
+
+    def pin(self):
+        pins = PREF.get("pins", [])
+        on = self.path not in pins
+        PREF["pins"] = pins + [self.path] if on else [p for p in pins if p != self.path]
+        save_prefs(PREF)
+        self.app.toast("On the Files start page" if on else "Unpinned")
+
+    def _make(self, title, dest, work):
+        def done(err):
+            if not err:
+                ops.note("copy", [("", dest)])
+                self.marked.clear()
+            self.reload(focus=dest)
+            self.app.toast(why(err) if err else f"Made {os.path.basename(dest)}", 3)
+        self.app.push(Transfer(title, work, done, "archive"))
+
+    def unpack(self, e):
+        dest = unique_dest(self.path, ops.stem(e["name"]))
+        self._make("Unpacking", dest, lambda m: ops.unpack(e["path"], dest, m))
+
+    def zip(self):
+        t = [e["path"] for e in self.targets()]
+        if t:
+            name = os.path.basename(t[0] if len(t) == 1 else self.path) or "files"
+            dest = unique_dest(self.path, name + ".zip")
+            self._make("Zipping", dest, lambda m: ops.pack(t, dest, m))
+
+    def install(self, path):
+        import shlex
+        from waveapps.toolbox import run_command
+        run_command(self.app, "sudo apt install " + shlex.quote(path))
+
+    def rename_many(self):
+        t = self.targets()
+
+        def done(v):
+            v = v.strip()
+            if not v:
+                return
+            if "/" in v:
+                self.app.toast("A name can't contain /")
+                return
+            if "#" not in v:
+                v += " #"
+            pairs = []
+            for i, e in enumerate(t):
+                base = e["name"].strip(".")
+                ext = "." + e["name"].rsplit(".", 1)[1] if "." in base and not e["dir"] else ""
+                pairs.append((e["path"], os.path.join(self.path, v.replace("#", str(i + 1).zfill(len(str(len(t))))) + ext)))
+            if any(os.path.lexists(b) for _, b in pairs):
+                self.app.toast("Some of those names are taken: try another", 3)
+                return
+            did, err = [], None
+            try:
+                for a, b in pairs:
+                    os.rename(a, b)
+                    did.append((a, b))
+            except OSError as e:
+                err = e
+            ops.note("rename", did)
+            self.marked.clear()
+            self.reload(focus=did[0][1] if did else None)
+            self.app.toast(why(err) if err else f"Renamed {len(did)} · U undoes", 2.5)
+        self.app.push(ui.TextInput(f"Rename {len(t)} together", "New name, # is the number", "", done, icon="edit",
+                                   help='"holiday #" makes holiday 1.jpg, holiday 2.jpg…'))
+
     def rename(self):
-        cur = self.current()
+        if len(self.marked) > 1:
+            self.rename_many()
+            return
+        cur = (self.targets() or [None])[0]
         if not cur:
             return
 
@@ -705,6 +1061,8 @@ class Folder(ui.Menu):
                 self.app.toast(why(e))
                 return
             CLIP["paths"] = [new if p == cur["path"] else p for p in CLIP["paths"]]
+            ops.note("rename", [(cur["path"], new)])
+            self.marked.clear()
             self.reload(focus=new)
         self.app.push(ui.TextInput("Rename", "New name", cur["name"], done, icon="edit"))
 
@@ -789,22 +1147,13 @@ class Folder(ui.Menu):
     def draw(self, c):
         super().draw(c)
         y = H - ui.FOOTER
-        if self.query is not None:                         # the filter replaces the key hints
-            c.img.paste((10, 10, 11), (0, y, W, H))
-            c.icon("search", 6, y + 2, 10, color=T.DIM)
-            q = self.query
-            c.text((20, y + 1), q or "type to filter", "medium", 10, T.TEXT if q else T.FAINT)
-            if q:
-                cx = 20 + T.text_w(T.font("medium", 10), q) + 1
-                if int(time.time() * 2) % 2 == 0:
-                    c.rect((cx, y + 2, cx + 1, y + 12), 0, fill=T.ACCENT)
-            n = len(self.items)
-            c.text((W - 7, y + 1), f"{n} match{'es' if n != 1 else ''}  ·  Esc", "medium", 9, T.DIM, "ra")
+        if self.query is not None:
+            draw_filter(c, self.query, len(self.items))
             self.tick = 0.5
         elif self.marked:
             c.img.paste((10, 10, 11), (0, y, W, H))
             n = len(self.marked)
-            c.text((7, y + 1), f"{n} marked  ·  C copy  X cut  D delete  ·  Esc clears", "medium", 10, T.ACCENT)
+            c.text((7, y + 1), f"{n} marked  ·  M move  O copy  L up to here  D trash  ·  Esc", "medium", 10, T.ACCENT)
             self.tick = None
         else:
             self.tick = None
@@ -832,9 +1181,20 @@ class Places(ui.Menu):
             if os.path.isdir(p):
                 items.append(ui.MenuItem(sub, (lambda p=p: self.app.push(Folder(p))), "folder", sub=pretty(p),
                                          data={"path": p}))
+        for p in PREF.get("pins", []):
+            if os.path.isdir(p) and p not in [it.data["path"] for it in items]:
+                items.insert(0, ui.MenuItem(os.path.basename(p) or p, (lambda p=p: self.app.push(Folder(p))), "star",
+                                            sub=pretty(p), data={"path": p}))
         for mp in mounts():
             place(os.path.basename(mp) or mp, mp, "usb")
+        if any(n.startswith("sd") for n in os.listdir("/sys/block")):
+            from waveapps import drives
+            items.append(ui.MenuItem("USB drives", lambda: self.app.push(drives.Drives()), "usb",
+                                     sub="Open, eject, format, flash"))
         place("System", "/", "drive")
+        n = len(ops.trashed(mounts()))
+        if n:
+            items.append(ui.MenuItem("Trash", lambda: self.app.push(Trash()), "trash", sub=f"{n} item{'s' if n > 1 else ''}"))
         if CLIP["paths"]:
             n = len(CLIP["paths"])
             items.append(ui.MenuItem(f"Clipboard: {n} item{'s' if n > 1 else ''}", self.show_clip, "paste",
@@ -849,6 +1209,103 @@ class Places(ui.Menu):
         names = "\n".join(pretty(p) for p in CLIP["paths"][:12])
         more = len(CLIP["paths"]) - 12
         self.app.push(ui.Message("Clipboard", names + (f"\n… and {more} more" if more > 0 else ""), "paste"))
+
+
+# ---------------------------------------------------------------- picking a file or folder
+class Picker(Folder):
+    """A folder list that hands one file, or this folder, to another app's screen."""
+
+    def __init__(self, path, choose, folders=False, fits=None, verb="Use this folder", skip=()):
+        super().__init__(path)
+        self.choose, self.folders, self.fits, self.verb, self.skip = choose, folders, fits, verb, set(skip)
+        self.hints = (("⏎", "Open or choose"), ("N", "New folder"), ("/", "Find"), ("Esc", "Up")) if folders else \
+            (("⏎", "Choose"), ("/", "Find"), ("Esc", "Up"))
+
+    def rebuild(self, focus=None, keep=False):
+        self.entries = [e for e in self.entries if e["dir"] or
+                        (not self.folders and (not self.fits or self.fits(e["name"])))]
+        self.entries = [e for e in self.entries if e["path"] not in self.skip]
+        super().rebuild(focus, keep)
+        if self.folders and self.query is None and not self.error:      # Enter, Enter: opened and chosen
+            on = bool(focus) and any(it.data["path"] == focus for it in self.items)
+            self.items.insert(0, ui.MenuItem(self.verb, lambda: self.pick(self.path), "check", right="⏎",
+                                             data={"path": "", "color": T.GREEN, "dir": True, "name": ""}))
+            self.sel = min(self.sel + 1, len(self.items) - 1) if on else 0
+        elif not self.items and not self.error and self.query is None:
+            self.empty = "Nothing to pick in here"
+
+    def open(self, e):
+        if e["dir"]:
+            if os.access(e["path"], os.R_OK | os.X_OK):
+                self.app.push(Picker(e["path"], self.choose, self.folders, self.fits, self.verb, self.skip))
+            else:
+                self.app.toast("Permission denied")
+        else:
+            self.pick(e["path"])
+
+    def pick(self, path):
+        app = self.app
+        while isinstance(app.stack[-1], (Picker, PickPlaces)):
+            app.pop()
+        self.choose(path)
+
+    def extra_key(self, k):
+        if self.query is None:
+            if k.is_("tab"):
+                if self.folders:
+                    self.pick(self.path)
+                return True
+            if k.is_("space", "delete") or (k.shift and k.is_("up", "down")):
+                return True
+            if self.folders and k.char in ("n", "N") and not k.ctrl:
+                self.new_folder()
+                return True
+            if k.char and not k.ctrl and k.char not in "/hHsS":      # no copy, cut, delete… here
+                return True
+        return super().extra_key(k)
+
+
+class PickPlaces(Places):
+    """Where to start looking."""
+
+    def __init__(self, choose, folders=False, fits=None, verb="Use this folder", near=None, title=None, skip=()):
+        super().__init__()
+        self.title = T.ellipsize(T.font("semibold", 13), title or ("Pick a folder" if folders else "Pick a file"), 190)
+        self.choose, self.folders, self.fits, self.verb, self.near, self.skip = choose, folders, fits, verb, near, skip
+        self.hints = (("⏎", "Open"), ("Esc", "Cancel"))
+
+    def on_show(self):
+        super().on_show()
+        spots = [it for it in self.items if it.data]
+        if self.near:                                   # moving: where you last put things, and nearby
+            near = [(d, "clock", "Last used · " + pretty(d)) for d in PREF.get("dests", [])]
+            if self.near != "/":
+                near.append((os.path.dirname(self.near), "up", "One folder up"))
+            try:
+                near += [(p, "folder", "In this folder") for p in sorted(
+                    (e.path for e in os.scandir(self.near) if e.is_dir() and not e.name.startswith(".")), key=str.casefold)]
+            except OSError:
+                pass
+            seen, rows = {self.near, *self.skip}, []
+            for p, icon, sub in near + [(it.data["path"], it.icon, it.sub) for it in spots]:
+                if p not in seen and os.path.isdir(p):
+                    seen.add(p)
+                    rows.append(ui.MenuItem("Home" if p == os.path.expanduser("~") else os.path.basename(p) or "System",
+                                            None, icon, sub=sub, data={"path": p}))
+            spots = rows
+        for it in spots:
+            it.action = lambda p=it.data["path"]: self.app.push(
+                Picker(p, self.choose, self.folders, self.fits, self.verb, self.skip))
+        self.set_items(spots)
+
+
+def pick_file(app, choose, fits=None):
+    """choose(path) with one file; fits(name) limits what is listed."""
+    app.push(PickPlaces(choose, False, fits))
+
+
+def pick_folder(app, choose):
+    app.push(PickPlaces(choose, True))
 
 
 class Info(ui.Screen):

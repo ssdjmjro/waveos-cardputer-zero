@@ -14,6 +14,11 @@ _lock = threading.Lock()
 
 def _sudo(args, password, timeout, input_text):
     env = dict(os.environ, LC_ALL="C")
+    if list(args) == ["true"]:
+        # "Is the password settled?" Ask sudo itself (-v) instead of running true: Store apps add
+        # NOPASSWD rules for /usr/bin/true (LANdevil does), and then "sudo true" passes without
+        # the password while every real command still needs it.
+        args = ["-v"]
     if password is None:
         cmd, data = ["sudo", "-n", *args], input_text
     else:
@@ -59,6 +64,19 @@ def run_wait(args, timeout=60, input_text=None):
     """Blocking variant for worker threads: uses the password already given, never asks."""
     ok, _, out = _sudo(args, _password, timeout, input_text)
     return ok, out
+
+
+def popen(args):
+    """Start args as root with pipes for its input and output. Call run(app, ["true"], …) first,
+    so that sudo's password question is settled."""
+    if _password is None:
+        return subprocess.Popen(["sudo", "-n", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(["sudo", "-S", "-p", "", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+    p.stdin.write(_password.encode() + b"\n")
+    p.stdin.flush()
+    return p
 
 
 def have_password():

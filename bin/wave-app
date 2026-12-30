@@ -126,7 +126,7 @@ def preload():
             except Exception:
                 pass
     for name in ("settings", "store", "terminal", "files", "camera", "ssh", "ir", "claude", "antigravity",
-                 "python", "wave"):
+                 "python", "wave", "toolbox", "fileops", "editor", "organize", "drives"):
         try:
             importlib.import_module("waveapps." + name)
         except Exception:

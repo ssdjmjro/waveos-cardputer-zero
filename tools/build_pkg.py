@@ -11,7 +11,7 @@
 import os, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.7.5"
+VERSION = "1.8.1"
 APPLAUNCH_BASE = "0.6.111"     # the APPLaunch release launcher/ builds the WAVE home screen from
 STAGE = os.path.join(ROOT, "build", "pkg")              # wave
 STAGE_FW = os.path.join(ROOT, "build", "pkg-fw")        # waveos-zero
@@ -30,6 +30,7 @@ APPS = [
     ("claude", "Claude Code", "Claude Code coding agent"),
     ("antigravity", "Antigravity", "Google Antigravity CLI coding agent"),
     ("settings", "Settings", "Wi-Fi, Bluetooth, display, sound, battery, time, storage, security, updates"),
+    ("toolbox", "Toolbox", "Edit files, flash and format USB drives, organize folders, find commands"),
     ("store", "Store", "The M5 CardputerZero App Store, in the WAVE look"),
 ]
 # APPLaunch reserves the label "SSH" for its built-in app: use a distinct label
@@ -43,15 +44,17 @@ Architecture: arm64
 Maintainer: {MAINTAINER}
 Homepage: {HOMEPAGE}
 Depends: python3, python3-pil, python3-pyte, python3-qrcode, openssh-client, curl, xz-utils,
- fonts-spleen | fonts-terminus-otb, fonts-inter
-Recommends: python3-picamera2, python3-simplejpeg, python3-av, python3-numpy, ffmpeg, python3-zxing-cpp
+ fonts-spleen | fonts-terminus-otb, fonts-inter, fdisk, dosfstools
+Recommends: exfatprogs, python3-picamera2, python3-simplejpeg, python3-av, python3-numpy, ffmpeg, python3-zxing-cpp
 Suggests: v4l-utils
 Replaces: waveos-zero (<< 1.7.0)
-Description: WAVE OS: ten apps and a home screen for the CardputerZero
+Description: WAVE OS: eleven apps and a home screen for the CardputerZero
  Terminal, Files, Camera (8 MP photos, video with sound, time-lapse, QR codes),
  SSH Hosts, Python IDE, IR (universal remote, TV off, learning, 9000-remote
  library), Claude Code and Antigravity front ends, Settings (Wi-Fi, Bluetooth,
- display, sound, battery, time, storage, security, updates) and a Store app that
+ display, sound, battery, time, storage, security, updates), Toolbox (text
+ editor, USB flashing and formatting, folder sorting, commands by what they do)
+ and a Store app that
  browses and installs from the M5 App Store through M5's own Store program. The
  WAVE OS app picks the home screen: WAVE's list (search, M5's apps in one folder)
  or M5's own carousel.
@@ -354,7 +357,7 @@ def build_wave():
     with open(os.path.join(lib, "wave-home"), "w") as f:
         f.write(helper)
     os.chmod(os.path.join(lib, "wave-home"), 0o755)
-    for tool in ("waveos-defaults", "wave-node-install"):
+    for tool in ("waveos-defaults", "wave-node-install", "wave-disk"):
         install(os.path.join(ROOT, "src/system", tool), os.path.join(lib, tool), 0o755)
     os.makedirs(os.path.join(STAGE, "usr/lib/udev/rules.d"))
     with open(os.path.join(STAGE, "usr/lib/udev/rules.d/70-waveos-lirc.rules"), "w") as f:

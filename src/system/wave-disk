@@ -1,0 +1,323 @@
+#!/usr/bin/python3 -I
+"""The root half of WAVE Toolbox's USB tools (run through sudo).
+
+  wave-disk flash IMAGE /dev/sdX          write a disk image, then read it back and compare
+  wave-disk format /dev/sdX FS [LABEL]    one new partition: fat32, exfat or ext4
+  wave-disk mount /dev/sdXN               open a drive under /media/<user>
+  wave-disk eject /dev/sdX                unmount everything and switch the drive off
+
+It only touches whole USB disks that hold no part of the running system, whoever asks.
+Progress is printed as one JSON object per line; the last is {"ok": …} or {"error": …}.
+flash stops when "stop" arrives on standard input, or when that closes (the app has gone).
+"""
+import fcntl, hashlib, json, os, pwd, re, shutil, struct, subprocess, sys, threading, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from wavekit import usb                                      # noqa: E402
+
+BLKRRPART, BLKFLSBUF, BLKGETSIZE64 = 0x125F, 0x1261, 0x80081272
+CHUNK = 1 << 20
+stop = threading.Event()
+
+
+class Fail(Exception):
+    pass
+
+
+def say(**kw):
+    try:
+        print(json.dumps(kw), flush=True)
+    except BrokenPipeError:                       # nobody is listening any more
+        sys.stdout = open(os.devnull, "w")
+        stop.set()
+
+
+def tool(*args, data=None):
+    try:
+        r = subprocess.run(args, input=data, capture_output=True, text=True,
+                           env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    except FileNotFoundError:
+        raise Fail(f"{args[0]} is not installed")
+    if r.returncode:
+        text = (r.stderr or r.stdout).strip().splitlines()
+        raise Fail(text[-1] if text else f"{args[0]} failed")
+    return r.stdout
+
+
+def drive(path):
+    d, reason = usb.find(path)
+    if not d:
+        raise Fail(reason)
+    return d
+
+
+def unmount(d):
+    for p in d["parts"]:
+        for m in p["mounts"]:
+            try:
+                tool("umount", m)
+            except Fail as e:
+                raise Fail("The drive is in use: close what is open on it" if "busy" in str(e) else str(e))
+            if m.startswith("/media/"):
+                try:
+                    os.rmdir(m)
+                except OSError:
+                    pass
+
+
+def watch_stdin():
+    # the password line sudo did not need may arrive here too: only "stop" and the end count
+    # (plain reads: a thread waiting inside sys.stdin makes Python crash when it exits)
+    text = b""
+    while b"stop" not in text.split(b"\n")[:-1]:
+        try:
+            more = os.read(0, 4096)
+        except OSError:
+            break
+        if not more:
+            break
+        text = (text + more)[-8192:]
+    stop.set()
+
+
+# -- images ------------------------------------------------------------------------------------
+class Source:
+    """An image file, unpacked while it is read. size: bytes when unpacked, if known."""
+
+    def __init__(self, path):
+        self.f = open(path, "rb", buffering=0)
+        self.packed = max(1, os.fstat(self.f.fileno()).st_size)
+        self.size, self.proc = None, None
+        low = path.lower()
+        if low.endswith(".xz"):
+            import lzma
+            self.r = lzma.open(self.f)
+            try:
+                out = tool("xz", "--robot", "--list", path)
+                self.size = int(re.search(r"^totals\t(?:[^\t]*\t){3}(\d+)", out, re.M).group(1))
+            except (Fail, AttributeError):
+                pass
+        elif low.endswith(".gz"):
+            import gzip
+            self.r = gzip.open(self.f)
+        elif low.endswith(".bz2"):
+            import bz2
+            self.r = bz2.open(self.f)
+        elif low.endswith(".zst"):
+            if not shutil.which("zstd"):
+                raise Fail("This image needs zstd: sudo apt install zstd")
+            self.proc = subprocess.Popen(["zstd", "-dcq"], stdin=self.f, stdout=subprocess.PIPE)
+            self.r = self.proc.stdout
+        elif low.endswith(".zip"):
+            import zipfile
+            z = zipfile.ZipFile(self.f)
+            inside = [i for i in z.infolist() if i.filename.lower().endswith((".img", ".iso"))]
+            if len(inside) != 1:
+                raise Fail("That zip does not hold exactly one .img or .iso")
+            self.size = inside[0].file_size
+            self.r = z.open(inside[0])
+        else:
+            self.size, self.r = self.packed, self.f
+
+    def part(self):
+        """How far through the file, 0-1."""
+        return min(1.0, os.lseek(self.f.fileno(), 0, os.SEEK_CUR) / self.packed)
+
+    def read(self):
+        """The next CHUNK bytes; short only at the end."""
+        buf = bytearray()
+        while len(buf) < CHUNK:
+            b = self.r.read(CHUNK - len(buf))
+            if not b:
+                break
+            buf += b
+        if not buf and self.proc and self.proc.wait():
+            raise Fail("The image file is damaged")
+        return bytes(buf)
+
+
+def flash(image, dev):
+    import zlib
+    threading.Thread(target=watch_stdin, daemon=True).start()
+    d = drive(dev)
+    if usb.holds(d, image):
+        raise Fail("The image is stored on that same drive: copy it off first")
+    src = Source(image)
+    if src.size and src.size > d["size"]:
+        raise Fail("The drive is too small for this image")
+    say(stage="Getting the drive ready", part=0)
+    unmount(d)
+    tool("wipefs", "-aq", dev)                    # a stopped write leaves a blank drive, not half an old one
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_EXCL)  # the kernel refuses this while anything uses it
+    except OSError as e:
+        raise Fail("The drive is in use" if e.errno == 16 else e.strerror)
+    try:
+        room = struct.unpack("Q", fcntl.ioctl(fd, BLKGETSIZE64, bytes(8)))[0]
+        digest, done, shown, synced = hashlib.sha256(), 0, 0.0, 0
+        while True:
+            if stop.is_set():
+                raise Fail("Stopped: the drive is not usable until you flash or format it")
+            try:
+                chunk = src.read()
+            except (EOFError, ValueError, zlib.error) as e:
+                raise Fail(f"The image file is damaged ({e})")
+            except Exception as e:
+                if type(e).__name__ in ("LZMAError", "BadGzipFile", "BadZipFile"):
+                    raise Fail(f"The image file is damaged ({e})")
+                raise
+            if not chunk:
+                break
+            if done + len(chunk) > room:
+                raise Fail("The drive is too small for this image")
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(fd, view):]
+            digest.update(chunk)
+            done += len(chunk)
+            if done - synced >= 4 * CHUNK:        # keep to the drive's real speed, and RAM free
+                os.fdatasync(fd)
+                synced = done
+            if time.monotonic() - shown > 0.3:
+                shown = time.monotonic()
+                say(stage="Writing", part=done / src.size if src.size else src.part(), bytes=done)
+        if not done:
+            raise Fail("The image is empty")
+        os.fsync(fd)
+        fcntl.ioctl(fd, BLKFLSBUF)                # read the drive itself, not what is in memory
+        os.lseek(fd, 0, os.SEEK_SET)
+        back, left = hashlib.sha256(), done
+        while left:
+            if stop.is_set():
+                raise Fail("Stopped while checking: the image is written but was not checked")
+            b = os.read(fd, min(CHUNK, left))
+            if not b:
+                break
+            back.update(b)
+            left -= len(b)
+            if time.monotonic() - shown > 0.3:
+                shown = time.monotonic()
+                say(stage="Checking", part=1 - left / done, bytes=done - left)
+        if back.digest() != digest.digest():
+            raise Fail("Check failed: the drive did not keep the data. It may be worn out")
+        try:
+            fcntl.ioctl(fd, BLKRRPART)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    say(ok=True, bytes=done)
+
+
+# -- the rest ----------------------------------------------------------------------------------
+KINDS = {"fat32": "c", "exfat": "7", "ext4": "83"}
+
+
+def format_(dev, fs, label=""):
+    if fs not in KINDS:
+        raise Fail("Unknown format")
+    label = re.sub(r"[^A-Za-z0-9 _-]", "", label).strip()
+    d = drive(dev)
+    maker = {"fat32": "mkfs.vfat", "exfat": "mkfs.exfat", "ext4": "mkfs.ext4"}[fs]
+    if not shutil.which(maker, path="/usr/sbin:/usr/bin:/sbin:/bin"):      # before anything is erased
+        raise Fail(f"{maker} is not installed")
+    say(stage="Erasing")
+    unmount(d)
+    tool("wipefs", "-aq", dev)
+    big = d["size"] > 2 * 10 ** 12                # an MBR table ends at 2 TB
+    kind = ("L" if fs == "ext4" else "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7") if big else KINDS[fs]
+    tool("sfdisk", "--wipe", "always", "--wipe-partitions", "always", dev,
+         data=f"label: {'gpt' if big else 'dos'}\nstart=1MiB, type={kind}\n")
+    subprocess.run(["udevadm", "settle", "--timeout=10"])
+    part = None
+    for _ in range(30):
+        parts = [p for p in drive(dev)["parts"] if p["path"] != dev]
+        if parts and os.path.exists(parts[0]["path"]):
+            part = parts[0]["path"]
+            break
+        time.sleep(0.2)
+    if not part:
+        raise Fail("The new partition did not appear: unplug the drive and try again")
+    say(stage="Formatting")
+    if fs == "fat32":
+        size = ["-F", "32"] if d["size"] > 600 << 20 else []
+        tool("mkfs.vfat", *size, "-n", label.upper()[:11] or "USB", part)
+    elif fs == "exfat":
+        tool("mkfs.exfat", "-L", label[:15] or "USB", part)
+    else:
+        owner = f"root_owner={os.environ.get('SUDO_UID', '0')}:{os.environ.get('SUDO_GID', '0')}"
+        tool("mkfs.ext4", "-q", "-F", "-E", owner, "-L", label[:16] or "USB", part)
+    tool("sync")
+    subprocess.run(["udevadm", "settle", "--timeout=10"])
+    say(ok=True, part_path=part)
+
+
+def mount(path):
+    p = usb.find_part(path)
+    if not p:
+        raise Fail("That is not a USB drive")
+    if p["mounts"]:
+        say(ok=True, at=p["mounts"][0])
+        return
+    if not p["fs"]:
+        raise Fail("Nothing readable on it: format it first")
+    if p["fs"].startswith("crypto_"):
+        raise Fail("That drive is encrypted")
+    uid, gid = int(os.environ.get("SUDO_UID", 0)), int(os.environ.get("SUDO_GID", 0))
+    base = os.path.join("/media", pwd.getpwuid(uid).pw_name)
+    os.makedirs(base, exist_ok=True)
+    name = re.sub(r"[^\w .-]", "_", p["label"]).strip(" .") or "USB"
+    at, n = os.path.join(base, name), 1
+    while os.path.ismount(at) or (os.path.isdir(at) and os.listdir(at)) or os.path.islink(at):
+        n += 1
+        at = os.path.join(base, f"{name} {n}")
+    os.makedirs(at, exist_ok=True)
+    opts = "nosuid,nodev"
+    if p["fs"] in ("vfat", "exfat", "ntfs"):
+        opts += f",uid={uid},gid={gid},umask=022" + (",utf8,flush" if p["fs"] == "vfat" else "")
+    kind = {"ntfs": "ntfs3"}.get(p["fs"], p["fs"])
+    try:
+        tool("mount", "-t", kind, "-o", opts, path, at)
+    except Fail:
+        os.rmdir(at)
+        raise
+    say(ok=True, at=at)
+
+
+def eject(dev):
+    d = drive(dev)
+    say(stage="Finishing writes")
+    unmount(d)
+    tool("sync")
+    fd = os.open(dev, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    with open(f"/sys/block/{os.path.basename(dev)}/device/delete", "w") as f:
+        f.write("1")
+    say(ok=True)
+
+
+def main(argv):
+    acts = {"flash": (flash, 2, 2), "format": (format_, 2, 3), "mount": (mount, 1, 1), "eject": (eject, 1, 1)}
+    fn, lo, hi = acts.get(argv[0] if argv else "", (None, 0, 0))
+    if not fn or not lo <= len(argv) - 1 <= hi:
+        sys.exit(__doc__)
+    try:
+        fn(*argv[1:])
+    except Fail as e:
+        say(error=str(e))
+        return 1
+    except OSError as e:
+        gone = e.errno in (5, 6, 19)              # EIO, ENXIO, ENODEV
+        say(error="The drive stopped answering: was it unplugged?" if gone else e.strerror or str(e))
+        return 1
+    except Exception as e:
+        say(error=f"{type(e).__name__}: {e}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

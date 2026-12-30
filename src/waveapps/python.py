@@ -125,6 +125,8 @@ def highlight(line, state):
 class Editor(ui.Screen):
     hints = (("^S", "Save"), ("^R", "Run"), ("^Z", "Undo"), ("Esc", "Menu"))
     tick = 0.5
+    multiline = True                    # highlighting depends on the lines above (open strings)
+    highlight = staticmethod(highlight)
 
     def __init__(self, path, on_close=None):
         super().__init__()
@@ -457,8 +459,9 @@ class Editor(ui.Screen):
                  f"{self.cy + 1}:{self.cx + 1}")
         y0 = ui.HEADER + 2
         state = ""
-        for i in range(min(self.top, len(self.lines))):              # string state above the view
-            state = highlight(self.lines[i], state)[1]
+        if self.multiline:
+            for i in range(min(self.top, len(self.lines))):          # string state above the view
+                state = self.highlight(self.lines[i], state)[1]
         d = c.d
         for row in range(r):
             i = self.top + row
@@ -469,7 +472,7 @@ class Editor(ui.Screen):
                 c.img.paste((22, 24, 28), (0, y - 1, W, y + self.lh - 1))
             num = str(i + 1).rjust(len(str(len(self.lines))))
             d.text((4, y), num, font=self.font, fill=T.ACCENT if i == self.cy else (78, 78, 84))
-            segs, state = highlight(self.lines[i], state)
+            segs, state = self.highlight(self.lines[i], state)
             col = 0
             for text, colour in segs:
                 end = col + len(text)
